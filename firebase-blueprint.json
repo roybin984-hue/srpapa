@@ -275,6 +275,14 @@
     "/coupons/{couponCode}/redemptions/{userId}": {
       "schema": { "$ref": "#/entities/CouponRedemption" },
       "description": "Per-user coupon redemption marker enforcing single use per user."
+    },
+    "/sharedPayloads/{fileId}": {
+      "schema": { "$ref": "#/entities/HostedFile" },
+      "description": "Admin-uploaded AES-256-GCM encrypted payloads (ZIP/Python/Shell up to 10 MB) safely synced to signed-in users."
+    },
+    "/sharedPayloads/{fileId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/HostedFileChunk" },
+      "description": "Encrypted ciphertext chunks for shared admin ZIP/script payloads (5 MB - 10 MB)."
     }
   }
 }

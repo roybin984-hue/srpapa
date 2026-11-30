@@ -235,7 +235,7 @@ fun AdminPanelDialog(
                                 }
 
                                 Text(
-                                    text = "Supports large payloads (5 MB+ up to 10 MB encrypted vault).",
+                                    text = "Supports .zip, .py, .sh (5 MB+ up to 10 MB encrypted vault).",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = CyanSecondary
                                 )
@@ -553,11 +553,8 @@ private fun AdminCreateScriptDialog(
             #!/usr/bin/env python3.12
             import requests
             import colorama
-            # [1] India (IN-MUM)
-            # [2] Singapore (SG-01)
-            # [3] Global Auto (24/7)
             name = input("Enter your name: ")
-            print(f"Python 3.12 hosted cleanly for {name}")
+            print(f"Python 3.12 24/7 cycle active for {name}")
             """.trimIndent()
         )
     }
@@ -579,9 +576,6 @@ private fun AdminCreateScriptDialog(
                             bodyText = """
                                 #!/usr/bin/env python3.12
                                 import requests
-                                [1] India (IN-MUM)
-                                [2] Singapore (SG-01)
-                                [3] Global Auto (24/7)
                                 name = input("Enter your name: ")
                                 print("Active Python 3.12 for {NAME}")
                             """.trimIndent()
@@ -594,10 +588,8 @@ private fun AdminCreateScriptDialog(
                             mimeType = "text/x-shellscript"
                             bodyText = """
                                 #!/data/data/com.termux/files/usr/bin/bash
-                                [1] India (IN-MUM)
-                                [2] Global Auto
                                 Enter your name:
-                                echo "Running for ${'$'}NAME"
+                                echo "Running 24/7 cycle for ${'$'}NAME"
                             """.trimIndent()
                         },
                         label = { Text("Shell") }

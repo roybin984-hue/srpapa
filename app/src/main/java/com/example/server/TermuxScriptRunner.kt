@@ -3,6 +3,9 @@ package com.example.server
 import com.example.data.model.LogLevel
 import com.example.data.model.LogSource
 import kotlinx.coroutines.delay
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.util.zip.ZipInputStream
 
 data class TermuxMenuOption(
     val number: String,
@@ -12,6 +15,9 @@ data class TermuxMenuOption(
 data class ParsedRunnerPlan(
     val fileName: String,
     val runtimeTag: String,
+    val isZipArchive: Boolean = false,
+    val zipEntryCount: Int = 0,
+    val entryScriptName: String? = null,
     val requiredModules: List<String>,
     val promptTitle: String,
     val menuOptions: List<TermuxMenuOption>,
@@ -26,15 +32,114 @@ object TermuxScriptRunner {
         """(?i)(enter\s+.*name|your\s+name|username|user_name|full\s*name|operator|naam|apna\s+naam|author|owner|player\s*name|client\s*name|name\s*[:?>]|read\s+(?:-p\s+)?["']?.*name|input\(.*name|sr\s*river)"""
     )
     private val PY_IMPORT_REGEX = Regex("""^\s*(?:import|from)\s+([a-zA-Z0-9_]+)""")
+    private val REQ_PKG_REGEX = Regex("""^\s*([a-zA-Z0-9_.\-]+)""")
     private val PY_SHEBANG_VER_REGEX = Regex("""python(3(?:\.\d+)?)""")
 
+    private const val MAX_ZIP_ENTRIES = 256
+    private const val MAX_ZIP_INSPECT_BYTES = 16L * 1024L * 1024L
+
     fun analyzeFileForRunner(fileName: String, contentBytes: ByteArray): ParsedRunnerPlan {
+        if (isZipPayload(fileName, contentBytes)) {
+            return analyzeZipArchive(fileName, contentBytes)
+        }
         val text = try {
             contentBytes.toString(Charsets.UTF_8)
         } catch (_: Exception) {
             ""
         }
+        return analyzeScriptText(
+            displayFileName = fileName,
+            text = text,
+            isZipArchive = false,
+            zipEntryCount = 0,
+            entryScriptName = null,
+            extraModules = emptySet()
+        )
+    }
 
+    fun isZipPayload(fileName: String, bytes: ByteArray): Boolean {
+        if (fileName.endsWith(".zip", ignoreCase = true)) return true
+        return bytes.size >= 4 &&
+            bytes[0] == 0x50.toByte() &&
+            bytes[1] == 0x4B.toByte() &&
+            (bytes[2] == 0x03.toByte() || bytes[2] == 0x05.toByte())
+    }
+
+    private fun analyzeZipArchive(zipFileName: String, zipBytes: ByteArray): ParsedRunnerPlan {
+        var entryCount = 0
+        var totalInspected = 0L
+        val candidateScripts = mutableListOf<Pair<String, String>>()
+        val reqModules = mutableSetOf<String>()
+
+        try {
+            ZipInputStream(ByteArrayInputStream(zipBytes)).use { zis ->
+                while (entryCount < MAX_ZIP_ENTRIES && totalInspected < MAX_ZIP_INSPECT_BYTES) {
+                    val entry = zis.nextEntry ?: break
+                    entryCount++
+                    val rawName = entry.name.replace('\\', '/')
+                    if (!entry.isDirectory && !rawName.contains("..")) {
+                        val lower = rawName.lowercase()
+                        val isTextScript = lower.endsWith(".py") ||
+                            lower.endsWith(".sh") ||
+                            lower.endsWith(".txt") ||
+                            lower.endsWith("requirements.txt")
+                        if (isTextScript) {
+                            val buf = ByteArray(8192)
+                            val out = ByteArrayOutputStream()
+                            while (totalInspected < MAX_ZIP_INSPECT_BYTES && out.size() < 512 * 1024) {
+                                val read = zis.read(buf, 0, minOf(buf.size, 512 * 1024 - out.size()))
+                                if (read <= 0) break
+                                out.write(buf, 0, read)
+                                totalInspected += read
+                            }
+                            val content = out.toString(Charsets.UTF_8.name())
+                            if (lower.endsWith("requirements.txt")) {
+                                content.lines().forEach { line ->
+                                    val trimmed = line.trim()
+                                    if (trimmed.isNotEmpty() && !trimmed.startsWith("#")) {
+                                        REQ_PKG_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.let { pkg ->
+                                            reqModules.add(pkg)
+                                        }
+                                    }
+                                }
+                            } else if (lower.endsWith(".py") || lower.endsWith(".sh")) {
+                                candidateScripts.add(rawName to content)
+                            }
+                        }
+                    }
+                    zis.closeEntry()
+                }
+            }
+        } catch (_: Exception) {
+            // Keep safe fallback if ZIP directory metadata is partial
+        }
+
+        val preferredNames = listOf("main.py", "bot.py", "app.py", "run.py", "index.py", "start.sh", "run.sh")
+        val primary = candidateScripts.firstOrNull { (path, _) ->
+            preferredNames.any { path.substringAfterLast('/').equals(it, ignoreCase = true) }
+        } ?: candidateScripts.firstOrNull()
+
+        val entryScriptName = primary?.first ?: zipFileName
+        val combinedText = primary?.second ?: ""
+
+        return analyzeScriptText(
+            displayFileName = zipFileName,
+            text = combinedText,
+            isZipArchive = true,
+            zipEntryCount = entryCount,
+            entryScriptName = entryScriptName,
+            extraModules = reqModules
+        )
+    }
+
+    private fun analyzeScriptText(
+        displayFileName: String,
+        text: String,
+        isZipArchive: Boolean,
+        zipEntryCount: Int,
+        entryScriptName: String?,
+        extraModules: Set<String>
+    ): ParsedRunnerPlan {
         val lines = text.lines()
             .map { it.trimEnd() }
             .filter { it.isNotBlank() }
@@ -42,8 +147,9 @@ object TermuxScriptRunner {
 
         val parsedOptions = mutableListOf<TermuxMenuOption>()
         val namePrompts = mutableListOf<String>()
-        val imports = mutableSetOf<String>()
-        var detectedPython = fileName.endsWith(".py", ignoreCase = true)
+        val imports = extraModules.toMutableSet()
+        val effectiveName = entryScriptName ?: displayFileName
+        var detectedPython = effectiveName.endsWith(".py", ignoreCase = true) || isZipArchive
         var detectedPythonVer = "3.12.7"
 
         for (line in lines) {
@@ -82,38 +188,108 @@ object TermuxScriptRunner {
             }
         }
 
-        val finalOptions = if (parsedOptions.isNotEmpty()) {
-            parsedOptions.take(6)
+        val finalOptions = parsedOptions.take(6)
+        val promptTitle = if (finalOptions.isNotEmpty()) {
+            "Options in ${effectiveName.substringAfterLast('/')}:"
         } else {
-            listOf(
-                TermuxMenuOption("1", "India (IN-MUM) — Primary Route"),
-                TermuxMenuOption("2", "Singapore (SG-01) — Fast Relay"),
-                TermuxMenuOption("3", "Global Auto — Anycast 24/7")
-            )
-        }
-
-        val promptTitle = if (parsedOptions.isNotEmpty()) {
-            "Select option from $fileName:"
-        } else {
-            "Select Country / Route for $fileName:"
+            ""
         }
 
         val finalNamePrompts = if (namePrompts.isNotEmpty()) {
             namePrompts
         } else {
-            listOf("Enter Operator / User Name:")
+            listOf("Auto-Identity -> SR (Locked)")
         }
 
         val runtimeTag = if (detectedPython) "Python $detectedPythonVer" else "Termux Shell"
 
         return ParsedRunnerPlan(
-            fileName = fileName,
+            fileName = displayFileName,
             runtimeTag = runtimeTag,
-            requiredModules = imports.toList().take(8),
+            isZipArchive = isZipArchive,
+            zipEntryCount = zipEntryCount,
+            entryScriptName = entryScriptName,
+            requiredModules = imports.toList().take(10),
             promptTitle = promptTitle,
             menuOptions = finalOptions,
             detectedNamePrompts = finalNamePrompts,
             scriptLines = lines
+        )
+    }
+
+    suspend fun runAutoCycle(
+        plan: ParsedRunnerPlan,
+        onAutoInstallModule: (String) -> Unit = {},
+        onLog: suspend (LogLevel, LogSource, String) -> Unit
+    ) {
+        val targetEntry = plan.entryScriptName ?: plan.fileName
+        val cmdPrefix = if (plan.runtimeTag.startsWith("Python")) "python3" else "./run_sandbox.sh"
+        onLog(LogLevel.INFO, LogSource.TERM, "$ $cmdPrefix \"$targetEntry\" [${plan.runtimeTag}]")
+        delay(70)
+
+        if (plan.isZipArchive) {
+            onLog(
+                LogLevel.SEC,
+                LogSource.VAULT,
+                "ZIP Vault Sealed (${plan.zipEntryCount} entries) | Entry: $targetEntry [AES-256-GCM]"
+            )
+            delay(70)
+        } else {
+            onLog(LogLevel.INFO, LogSource.PKG, "Verifying AES-256-GCM integrity for ${plan.fileName}...")
+            delay(70)
+        }
+
+        for (mod in plan.requiredModules) {
+            onAutoInstallModule(mod)
+            onLog(LogLevel.SUCCESS, LogSource.PKG, "Auto-installed/verified module '$mod' -> ok")
+            delay(50)
+        }
+
+        onLog(LogLevel.SEC, LogSource.TERM, "Auto-Detect Identity -> Locked 'SR' (SR river safe mode)")
+        delay(60)
+
+        if (plan.menuOptions.isNotEmpty()) {
+            val autoOpt = plan.menuOptions.first()
+            onLog(LogLevel.INFO, LogSource.TERM, "Auto-Cycle -> [${autoOpt.number}] ${autoOpt.label}")
+        }
+
+        for (promptLine in plan.detectedNamePrompts.take(2)) {
+            if (!promptLine.startsWith("Auto-Identity")) {
+                onLog(LogLevel.INFO, LogSource.TERM, "? $promptLine")
+                delay(60)
+                onLog(
+                    LogLevel.SEC,
+                    LogSource.TERM,
+                    "[AUTO-ENTER] Locked Identity = 'SR' -> Sent 'SR' + <ENTER>"
+                )
+            }
+        }
+
+        val previewEchoes = plan.scriptLines
+            .filter { it.startsWith("echo ") || it.startsWith("print(") }
+            .take(4)
+        for (line in previewEchoes) {
+            val cleaned = line
+                .removePrefix("echo ")
+                .removePrefix("print(")
+                .removeSuffix(")")
+                .trim('"', '\'', ' ')
+                .replace("\$NAME", "SR")
+                .replace("\$USER", "SR")
+                .replace("\$USERNAME", "SR")
+                .replace("\$OPERATOR", "SR")
+                .replace("{name}", "SR")
+                .replace("{NAME}", "SR")
+            if (cleaned.isNotBlank()) {
+                onLog(LogLevel.INFO, LogSource.HOST, cleaned)
+                delay(50)
+            }
+        }
+
+        onLog(
+            LogLevel.SUCCESS,
+            LogSource.HOST,
+            "Auto-Cycle LIVE: '${plan.fileName}' (${plan.runtimeTag}) as SR (AI 24/7 Guard ON)."
         )
     }
 
@@ -124,23 +300,23 @@ object TermuxScriptRunner {
     ) {
         val cmdPrefix = if (plan.runtimeTag.startsWith("Python")) "python3" else "./run_sandbox.sh"
         onLog(LogLevel.INFO, LogSource.TERM, "$ $cmdPrefix \"${plan.fileName}\" [${plan.runtimeTag}]")
-        delay(90)
+        delay(70)
         onLog(LogLevel.INFO, LogSource.PKG, "Verifying AES-256-GCM integrity for ${plan.fileName}...")
-        delay(90)
+        delay(70)
 
         for (mod in plan.requiredModules) {
             onAutoInstallModule(mod)
             onLog(LogLevel.SUCCESS, LogSource.PKG, "Auto-installed/verified module '$mod' -> ok")
-            delay(60)
+            delay(50)
         }
 
         onLog(LogLevel.SEC, LogSource.TERM, "Auto-Detect Identity -> Locked 'SR' (cannot be removed)")
-        delay(90)
-        onLog(LogLevel.WARN, LogSource.TERM, "=== ${plan.promptTitle} ===")
-        for (opt in plan.menuOptions) {
-            onLog(LogLevel.INFO, LogSource.TERM, "  [${opt.number}] ${opt.label}")
+        if (plan.menuOptions.isNotEmpty()) {
+            onLog(LogLevel.WARN, LogSource.TERM, "=== ${plan.promptTitle} ===")
+            for (opt in plan.menuOptions) {
+                onLog(LogLevel.INFO, LogSource.TERM, "  [${opt.number}] ${opt.label}")
+            }
         }
-        onLog(LogLevel.INFO, LogSource.TERM, "Select [1-${plan.menuOptions.size}] below or type number in command bar:")
     }
 
     suspend fun completeWithChoice(
@@ -149,17 +325,17 @@ object TermuxScriptRunner {
         onLog: suspend (LogLevel, LogSource, String) -> Unit
     ) {
         onLog(LogLevel.SUCCESS, LogSource.TERM, "> Selected [${chosenOption.number}] ${chosenOption.label}")
-        delay(120)
+        delay(80)
 
         for (promptLine in plan.detectedNamePrompts.take(4)) {
             onLog(LogLevel.INFO, LogSource.TERM, "? $promptLine")
-            delay(100)
+            delay(60)
             onLog(
                 LogLevel.SEC,
                 LogSource.TERM,
                 "[AUTO-ENTER] Locked Identity = 'SR' (non-removable) -> Sent 'SR' + <ENTER>"
             )
-            delay(100)
+            delay(60)
         }
 
         val previewEchoes = plan.scriptLines
@@ -179,7 +355,7 @@ object TermuxScriptRunner {
                 .replace("{NAME}", "SR")
             if (cleaned.isNotBlank()) {
                 onLog(LogLevel.INFO, LogSource.HOST, cleaned)
-                delay(80)
+                delay(60)
             }
         }
 

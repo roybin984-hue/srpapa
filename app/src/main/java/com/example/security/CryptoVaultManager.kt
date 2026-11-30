@@ -84,6 +84,27 @@ class CryptoVaultManager(context: Context) {
     }
 
     /**
+     * Seals an admin-uploaded shared payload (ZIP/script) with an app-bound AES-256-GCM key
+     * so any signed-in user receives and runs the same protected payload without raw disk exposure.
+     */
+    fun sealSharedAndEncrypt(fileId: String, plainBytes: ByteArray): EncryptedEnvelope {
+        val sha256 = sha256Hex(plainBytes)
+        reSealLocally(fileId, plainBytes)
+
+        val sharedKey = deriveSharedCloudKey()
+        val cloudIv = ByteArray(12).also { SecureRandom().nextBytes(it) }
+        val cloudCipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+        cloudCipher.init(Cipher.ENCRYPT_MODE, sharedKey, GCMParameterSpec(128, cloudIv))
+        val cloudEncrypted = cloudCipher.doFinal(plainBytes)
+
+        return EncryptedEnvelope(
+            ciphertextBase64 = Base64.encodeToString(cloudEncrypted, Base64.NO_WRAP),
+            ivBase64 = Base64.encodeToString(cloudIv, Base64.NO_WRAP),
+            sha256Hex = sha256
+        )
+    }
+
+    /**
      * Decrypts strictly into an in-memory ByteArray (never writes plaintext to storage).
      * Prefers the hardware Keystore-sealed local vault, falling back to the Firebase encrypted blob.
      */
@@ -118,7 +139,11 @@ class CryptoVaultManager(context: Context) {
 
         val cloudIv = Base64.decode(cloudIvBase64, Base64.NO_WRAP)
         val cloudCipherBytes = Base64.decode(cloudCipherBase64, Base64.NO_WRAP)
-        val cloudKey = deriveCloudKey(uid)
+        val cloudKey = if (fileId.startsWith(SHARED_FILE_PREFIX)) {
+            deriveSharedCloudKey()
+        } else {
+            deriveCloudKey(uid)
+        }
         val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
         cipher.init(Cipher.DECRYPT_MODE, cloudKey, GCMParameterSpec(128, cloudIv))
         val plain = cipher.doFinal(cloudCipherBytes)
@@ -181,11 +206,19 @@ class CryptoVaultManager(context: Context) {
         return SecretKeySpec(hash, "AES")
     }
 
+    private fun deriveSharedCloudKey(): SecretKey {
+        val material = "$SHARED_VAULT_SCOPE::$CLOUD_KEY_PEPPER::${appContext.packageName}".toByteArray(Charsets.UTF_8)
+        val hash = MessageDigest.getInstance("SHA-256").digest(material)
+        return SecretKeySpec(hash, "AES")
+    }
+
     companion object {
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val KEYSTORE_ALIAS = "sr_termhost_vault_key_v1"
         private const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"
         private const val CLOUD_KEY_PEPPER = "SR_TERMHOST_SEALED_VAULT_2026"
+        private const val SHARED_VAULT_SCOPE = "SR_SHARED_ADMIN_PAYLOAD"
+        const val SHARED_FILE_PREFIX = "shared_"
         private const val KEY_PIN_HASH = "vault_pin_hash"
         private const val KEY_HAS_CUSTOM_PIN = "vault_has_custom_pin"
         const val DEFAULT_PIN = "0000"

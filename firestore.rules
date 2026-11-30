@@ -204,5 +204,72 @@ service cloud.firestore {
         allow update, delete: if false;
       }
     }
+
+    function isValidSharedPayload(data) {
+      return data.uploadedBy is string && data.uploadedBy == request.auth.uid &&
+             data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 128 &&
+             data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 128 &&
+             data.sizeBytes is int && data.sizeBytes >= 0 && data.sizeBytes <= 10485760 &&
+             data.sha256Hash is string && data.sha256Hash.size() == 64 &&
+             data.encryptedPayload is string && data.encryptedPayload.size() >= 1 && data.encryptedPayload.size() <= 950000 &&
+             data.encryptionIv is string && data.encryptionIv.size() >= 1 && data.encryptionIv.size() <= 64 &&
+             data.active is bool &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    match /sharedPayloads/{fileId} {
+      allow list: if isSignedIn();
+      allow get: if isSignedIn() && isValidId(fileId);
+
+      allow create: if isSignedIn() &&
+                       isValidId(fileId) &&
+                       incoming().keys().hasAll([
+                         'uploadedBy', 'fileName', 'mimeType', 'sizeBytes',
+                         'sha256Hash', 'encryptedPayload', 'encryptionIv',
+                         'active', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'uploadedBy', 'fileName', 'mimeType', 'sizeBytes',
+                         'sha256Hash', 'encryptedPayload', 'encryptionIv',
+                         'active', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidSharedPayload(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(fileId) &&
+                       existing().uploadedBy == request.auth.uid &&
+                       incoming().uploadedBy == existing().uploadedBy &&
+                       incoming().createdAt == existing().createdAt &&
+                       isValidSharedPayload(incoming()) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'fileName', 'mimeType', 'sizeBytes',
+                         'sha256Hash', 'encryptedPayload', 'encryptionIv',
+                         'active', 'updatedAt'
+                       ]);
+
+      allow delete: if isSignedIn() &&
+                       isValidId(fileId) &&
+                       existing().uploadedBy == request.auth.uid;
+
+      match /chunks/{chunkId} {
+        allow list: if isSignedIn();
+        allow get: if isSignedIn() && isValidId(chunkId);
+
+        allow create: if isSignedIn() &&
+                         isValidId(chunkId) &&
+                         incoming().keys().hasAll(['uploadedBy', 'fileId', 'chunkIndex', 'data']) &&
+                         incoming().keys().hasOnly(['uploadedBy', 'fileId', 'chunkIndex', 'data']) &&
+                         incoming().uploadedBy == request.auth.uid &&
+                         incoming().fileId == fileId &&
+                         incoming().chunkIndex is int && incoming().chunkIndex >= 0 && incoming().chunkIndex <= 100 &&
+                         incoming().data is string && incoming().data.size() >= 1 && incoming().data.size() <= 750000;
+
+        allow update: if false;
+        allow delete: if isSignedIn() &&
+                         isValidId(chunkId) &&
+                         get(/databases/$(database)/documents/sharedPayloads/$(fileId)).data.uploadedBy == request.auth.uid;
+      }
+    }
   }
 }

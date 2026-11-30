@@ -89,7 +89,7 @@ class HostViewModel(
     private val _pendingRunnerPlan = MutableStateFlow<ParsedRunnerPlan?>(null)
     val pendingRunnerPlan: StateFlow<ParsedRunnerPlan?> = _pendingRunnerPlan.asStateFlow()
 
-    private val _selectedRouteLabel = MutableStateFlow("India (IN-MUM)")
+    private val _selectedRouteLabel = MutableStateFlow("Direct 24/7")
     val selectedRouteLabel: StateFlow<String> = _selectedRouteLabel.asStateFlow()
 
     private val _showAdminPanel = MutableStateFlow(false)
@@ -219,34 +219,51 @@ class HostViewModel(
         }
     }
 
+    private var lastSharedPayloadId: String? = null
+
     /**
-     * AI Auto-Recovery Supervisor: automatically restarts and re-mounts the host daemon
-     * if it ever stops unexpectedly — ONLY stops permanently when user explicitly taps STOP or LOCK.
-     * Automatic watchdog recoveries never consume additional user credits.
+     * AI Auto-Recovery Supervisor: automatically keeps the 24/7 cycle running and restarts
+     * the host daemon if it ever stops unexpectedly — ONLY stops when user taps STOP or LOCK.
+     * Automatic cycle ticks and recoveries never consume additional user credits.
      */
     private fun startAutoRecoveryWatchdog() {
         watchdogJob?.cancel()
         watchdogJob = viewModelScope.launch {
+            var cycleTicks = 0
             while (isActive) {
                 delay(4000L)
                 val cfg = (configState.value as? UiState.Success)?.data ?: continue
-                if (userStoppedManually || cfg.vaultLocked) continue
-                if (cfg.hostRunning && cfg.onlineConnected && !localServer.isRunning) {
-                    appendLocalConsole(
-                        LogLevel.WARN,
-                        LogSource.HOST,
-                        "[AI-GUARD] Unexpected stop detected — auto-restarting 24/7 host..."
-                    )
-                    val activeFile = currentFiles().firstOrNull { it.id == cfg.activeFileId }
-                        ?: currentFiles().firstOrNull { it.active }
-                        ?: currentFiles().firstOrNull()
-                    if (activeFile != null) {
-                        mountAndStartServer(cfg, activeFile)
-                        lastMountedSignature = "${activeFile.id}:${activeFile.sha256Hash}:${cfg.hostPort}"
+                if (userStoppedManually || cfg.vaultLocked) {
+                    cycleTicks = 0
+                    continue
+                }
+                if (cfg.hostRunning && cfg.onlineConnected) {
+                    if (!localServer.isRunning) {
+                        appendLocalConsole(
+                            LogLevel.WARN,
+                            LogSource.HOST,
+                            "[AI-GUARD] Unexpected stop detected — auto-restarting 24/7 cycle..."
+                        )
+                        val activeFile = currentFiles().firstOrNull { it.id == cfg.activeFileId }
+                            ?: currentFiles().firstOrNull { it.active }
+                            ?: currentFiles().firstOrNull()
+                        if (activeFile != null) {
+                            mountAndStartServer(cfg, activeFile)
+                            lastMountedSignature = "${activeFile.id}:${activeFile.sha256Hash}:${cfg.hostPort}"
+                        } else {
+                            val port = localServer.start(cfg.hostPort.toInt())
+                            _boundPort.value = port
+                            _serverActive.value = true
+                        }
                     } else {
-                        val port = localServer.start(cfg.hostPort.toInt())
-                        _boundPort.value = port
-                        _serverActive.value = true
+                        cycleTicks++
+                        if (cycleTicks % 8 == 0) {
+                            appendLocalConsole(
+                                LogLevel.INFO,
+                                LogSource.HOST,
+                                "[AI-CYCLE] 24/7 sandbox active on 127.0.0.1:${_boundPort.value} (SR Guard OK)"
+                            )
+                        }
                     }
                 }
             }
@@ -268,7 +285,22 @@ class HostViewModel(
                     "System under scheduled maintenance by SR"
                 }
 
+                val latestShared = files.firstOrNull {
+                    it.id.startsWith(CryptoVaultManager.SHARED_FILE_PREFIX) && it.active
+                }
+                if (latestShared != null &&
+                    lastSharedPayloadId != null &&
+                    latestShared.id != lastSharedPayloadId &&
+                    cfg.activeFileId != latestShared.id
+                ) {
+                    lastSharedPayloadId = latestShared.id
+                    dataStore.updateConfigFields(activeFileId = latestShared.id)
+                } else if (latestShared != null && lastSharedPayloadId == null) {
+                    lastSharedPayloadId = latestShared.id
+                }
+
                 val activeFile = files.firstOrNull { it.id == cfg.activeFileId }
+                    ?: latestShared
                     ?: files.firstOrNull { it.active }
                     ?: files.firstOrNull()
 
@@ -292,7 +324,16 @@ class HostViewModel(
 
                 if (activeFile != null && activeFile.id != lastNotifiedFileId && !cfg.vaultLocked) {
                     lastNotifiedFileId = activeFile.id
-                    triggerInteractiveRunner(activeFile)
+                    _pendingRunnerPlan.value = null
+                    if (cfg.hostRunning) {
+                        triggerAutoCycle(activeFile)
+                    } else {
+                        appendLocalConsole(
+                            LogLevel.SUCCESS,
+                            LogSource.VAULT,
+                            "Encrypted payload ready: '${activeFile.fileName}' (${activeFile.sizeBytes} B) — Tap START for auto-cycle."
+                        )
+                    }
                 }
 
                 if (cfg.vaultLocked || !cfg.onlineConnected || !cfg.hostRunning) {
@@ -358,7 +399,7 @@ class HostViewModel(
         }
     }
 
-    private suspend fun triggerInteractiveRunner(file: HostedFile) {
+    private suspend fun triggerAutoCycle(file: HostedFile) {
         val bytes = try {
             val cipherText = dataStore.resolveCloudCiphertext(file)
             withContext(Dispatchers.Default) {
@@ -376,8 +417,8 @@ class HostViewModel(
 
         val plan = TermuxScriptRunner.analyzeFileForRunner(file.fileName, bytes)
         vault.wipeSensitiveMemory(bytes)
-        _pendingRunnerPlan.value = plan
-        TermuxScriptRunner.runPreMenuPhase(
+        _pendingRunnerPlan.value = null
+        TermuxScriptRunner.runAutoCycle(
             plan = plan,
             onAutoInstallModule = { mod -> bootstrapper.installExtraModule(mod) }
         ) { level, source, msg ->
@@ -459,10 +500,16 @@ class HostViewModel(
 
         userStoppedManually = false
         viewModelScope.launch {
+            if (!ensureAndDeductRunCredit()) return@launch
             if (cfg.activeFileId != target.id) {
                 dataStore.updateConfigFields(activeFileId = target.id)
             }
-            triggerInteractiveRunner(target)
+            triggerAutoCycle(target)
+            dataStore.updateConfigFields(
+                onlineConnected = true,
+                hostRunning = true,
+                autoInstalled = true
+            )
         }
     }
 
@@ -493,7 +540,7 @@ class HostViewModel(
                 hostRunning = true,
                 autoInstalled = true
             )
-            _actionBanner.value = "Running '${plan.fileName}' on ${chosen.label} as SR (AI 24/7)."
+            _actionBanner.value = "Running '${plan.fileName}' as SR (AI 24/7)."
         }
     }
 
@@ -546,8 +593,9 @@ class HostViewModel(
                 ?: currentFiles().firstOrNull { it.active }
                 ?: currentFiles().firstOrNull()
 
-            if (_pendingRunnerPlan.value == null && activeFile != null && !cfg.hostRunning) {
-                triggerInteractiveRunner(activeFile)
+            if (activeFile != null) {
+                lastNotifiedFileId = activeFile.id
+                triggerAutoCycle(activeFile)
             }
 
             val res = dataStore.updateConfigFields(
@@ -556,8 +604,8 @@ class HostViewModel(
                 autoInstalled = true
             )
             if (res.isSuccess) {
-                appendLocalConsole(LogLevel.SUCCESS, LogSource.HOST, "Host daemon started (AI 24/7 Guard ON) by SR.")
-                dataStore.appendLog(LogLevel.SUCCESS, LogSource.HOST, "Host daemon started.")
+                appendLocalConsole(LogLevel.SUCCESS, LogSource.HOST, "24/7 Auto-Cycle started (AI Guard ON) by SR.")
+                dataStore.appendLog(LogLevel.SUCCESS, LogSource.HOST, "Auto-cycle daemon started.")
             }
         }
     }
@@ -574,7 +622,7 @@ class HostViewModel(
             _serverActive.value = false
             val res = dataStore.updateConfigFields(hostRunning = false)
             if (res.isSuccess) {
-                appendLocalConsole(LogLevel.WARN, LogSource.HOST, "Host stopped manually by user. Auto-restart paused.")
+                appendLocalConsole(LogLevel.WARN, LogSource.HOST, "Host stopped manually by user. Auto-cycle paused.")
                 dataStore.appendLog(LogLevel.WARN, LogSource.HOST, "Host daemon stopped.")
             }
         }
@@ -591,7 +639,7 @@ class HostViewModel(
             if (!cfg.hostRunning && !ensureAndDeductRunCredit()) {
                 return@launch
             }
-            appendLocalConsole(LogLevel.INFO, LogSource.HOST, "Restarting SR TermHost 24/7 daemon...")
+            appendLocalConsole(LogLevel.INFO, LogSource.HOST, "Restarting SR TermHost 24/7 auto-cycle...")
             localServer.stop()
             localServer.wipeMountedPayload()
             lastMountedSignature = null
@@ -612,12 +660,13 @@ class HostViewModel(
                 hostRunning = true
             )
             if (res.isSuccess && activeFile != null) {
+                lastNotifiedFileId = activeFile.id
                 mountAndStartServer(cfg.copy(onlineConnected = true, hostRunning = true), activeFile)
                 lastMountedSignature = "${activeFile.id}:${activeFile.sha256Hash}:${cfg.hostPort}"
-                triggerInteractiveRunner(activeFile)
+                triggerAutoCycle(activeFile)
             }
             dataStore.appendLog(LogLevel.SUCCESS, LogSource.HOST, "Host daemon restarted cleanly.")
-            _actionBanner.value = "Host restarted 24/7."
+            _actionBanner.value = "Auto-cycle restarted 24/7."
         }
     }
 
@@ -761,7 +810,7 @@ class HostViewModel(
     }
 
     fun uploadHostedFile(fileName: String, mimeType: String, plainBytes: ByteArray) {
-        val cleanName = fileName.trim().ifEmpty { "payload.py" }.take(128)
+        val cleanName = fileName.trim().ifEmpty { "payload.zip" }.take(128)
         if (plainBytes.size > MAX_UPLOAD_BYTES) {
             vault.wipeSensitiveMemory(plainBytes)
             _actionBanner.value = "File exceeds 10 MB encrypted limit."
@@ -769,10 +818,20 @@ class HostViewModel(
         }
         val plainSizeBytes = plainBytes.size.toLong()
         viewModelScope.launch {
-            val fileId = "sr_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+            val rawSuffix = UUID.randomUUID().toString().replace("-", "").take(12)
+            val useSharedCloud = !dataStore.isGuestMode
+            val fileId = if (useSharedCloud) {
+                "${CryptoVaultManager.SHARED_FILE_PREFIX}$rawSuffix"
+            } else {
+                "sr_$rawSuffix"
+            }
             val envelope = try {
                 withContext(Dispatchers.Default) {
-                    vault.sealAndEncrypt(currentUserId, fileId, plainBytes)
+                    if (useSharedCloud) {
+                        vault.sealSharedAndEncrypt(fileId, plainBytes)
+                    } else {
+                        vault.sealAndEncrypt(currentUserId, fileId, plainBytes)
+                    }
                 }
             } finally {
                 vault.wipeSensitiveMemory(plainBytes)
@@ -789,8 +848,12 @@ class HostViewModel(
             if (res.isSuccess) {
                 runCreditCharged = false
                 lastNotifiedFileId = null
-                appendLocalConsole(LogLevel.SUCCESS, LogSource.VAULT, "Uploaded & sealed '$cleanName' ($plainSizeBytes B).")
-                _actionBanner.value = "Uploaded '$cleanName' to private vault."
+                appendLocalConsole(
+                    LogLevel.SUCCESS,
+                    LogSource.VAULT,
+                    "Uploaded & sealed '$cleanName' ($plainSizeBytes B${if (useSharedCloud) " — Shared Cloud Vault" else ""})."
+                )
+                _actionBanner.value = "Uploaded '$cleanName' to encrypted vault."
             } else {
                 _actionBanner.value = res.exceptionOrNull()?.localizedMessage ?: "Upload failed"
             }
@@ -1093,11 +1156,8 @@ class HostViewModel(
         private val DEFAULT_RUNTIME_SCRIPT = """
             #!/data/data/com.termux/files/usr/bin/bash
             # SR TermHost Private Encrypted Entrypoint
-            [1] India (IN-MUM) — Primary Route
-            [2] Singapore (SG-01) — Fast Relay
-            [3] Global Auto — Anycast 24/7
             Enter your name:
-            echo "SR TermHost 24/7 active for ${'$'}NAME"
+            echo "SR TermHost 24/7 cycle active for ${'$'}NAME"
         """.trimIndent()
     }
 }

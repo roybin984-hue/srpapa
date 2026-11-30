@@ -256,3 +256,52 @@ test("Cross-user isolation: Alice cannot read or write Bob's documents", async (
     })
   );
 });
+
+test("Shared admin ZIP/script payloads allow signed-in reads while preventing tampering by non-uploaders", async () => {
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const ts = new Date(Date.now() - 2000);
+
+  await assertFails(unauthDb.collection("sharedPayloads").get());
+
+  await assertSucceeds(
+    aliceDb.collection("sharedPayloads").doc("shared_zip_1").set({
+      uploadedBy: ALICE_UID,
+      fileName: "bot_pack.zip",
+      mimeType: "application/zip",
+      sizeBytes: 6 * 1024 * 1024,
+      sha256Hash: "b".repeat(64),
+      encryptedPayload: "CHUNKED",
+      encryptionIv: "MTIzNDU2Nzg5MDEy",
+      active: true,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  await assertSucceeds(
+    aliceDb.collection("sharedPayloads").doc("shared_zip_1").collection("chunks").doc("chunk_0000").set({
+      uploadedBy: ALICE_UID,
+      fileId: "shared_zip_1",
+      chunkIndex: 0,
+      data: "ZW5jcnlwdGVkX3ppcF9jaHVuaw==",
+    })
+  );
+
+  // Any signed-in user (Bob) can safely read the encrypted shared ZIP payload
+  await assertSucceeds(bobDb.collection("sharedPayloads").get());
+  await assertSucceeds(bobDb.collection("sharedPayloads").doc("shared_zip_1").collection("chunks").get());
+
+  // Non-uploader Bob cannot overwrite or delete Alice's shared ZIP payload
+  await assertFails(
+    bobDb.collection("sharedPayloads").doc("shared_zip_1").update({
+      active: false,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertFails(bobDb.collection("sharedPayloads").doc("shared_zip_1").delete());
+
+  // Uploader Alice can delete it
+  await assertSucceeds(aliceDb.collection("sharedPayloads").doc("shared_zip_1").delete());
+});

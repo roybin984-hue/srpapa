@@ -86,12 +86,62 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `termux script runner provides country defaults when file has no explicit menu`() {
+    fun `termux script runner has no fake country defaults when file has no explicit menu`() = runBlocking {
         val plain = "print('hello host')".toByteArray(Charsets.UTF_8)
         val plan = TermuxScriptRunner.analyzeFileForRunner("app.py", plain)
-        assertEquals(3, plan.menuOptions.size)
-        assertTrue(plan.menuOptions[0].label.contains("India"))
+        assertTrue(plan.menuOptions.isEmpty())
         assertTrue(plan.detectedNamePrompts.isNotEmpty())
+
+        val logged = mutableListOf<String>()
+        TermuxScriptRunner.runAutoCycle(plan) { _, _, msg -> logged.add(msg) }
+        assertTrue(logged.any { it.contains("Auto-Cycle LIVE") })
+    }
+
+    @Test
+    fun `termux script runner safely inspects zip archive and auto installs requirements`() = runBlocking {
+        val baos = java.io.ByteArrayOutputStream()
+        java.util.zip.ZipOutputStream(baos).use { zos ->
+            zos.putNextEntry(java.util.zip.ZipEntry("requirements.txt"))
+            zos.write("requests==2.31.0\ncolorama\n".toByteArray())
+            zos.closeEntry()
+
+            zos.putNextEntry(java.util.zip.ZipEntry("../../evil_traversal.py"))
+            zos.write("import badpkg\n".toByteArray())
+            zos.closeEntry()
+
+            zos.putNextEntry(java.util.zip.ZipEntry("bot_pack/main.py"))
+            zos.write(
+                """
+                #!/usr/bin/env python3.12
+                import aiohttp
+                name = input("Enter your name: ")
+                print("ZIP Running for {NAME}")
+                """.trimIndent().toByteArray()
+            )
+            zos.closeEntry()
+        }
+
+        val plan = TermuxScriptRunner.analyzeFileForRunner("sr_bot.zip", baos.toByteArray())
+        assertTrue(plan.isZipArchive)
+        assertEquals("bot_pack/main.py", plan.entryScriptName)
+        assertEquals("Python 3.12.7", plan.runtimeTag)
+        assertTrue(plan.requiredModules.contains("requests"))
+        assertTrue(plan.requiredModules.contains("colorama"))
+        assertTrue(plan.requiredModules.contains("aiohttp"))
+        assertTrue(!plan.requiredModules.contains("badpkg"))
+        assertTrue(plan.menuOptions.isEmpty())
+
+        val installed = mutableListOf<String>()
+        val logged = mutableListOf<String>()
+        TermuxScriptRunner.runAutoCycle(
+            plan = plan,
+            onAutoInstallModule = { installed.add(it) }
+        ) { _, _, msg -> logged.add(msg) }
+
+        assertTrue(installed.containsAll(listOf("requests", "colorama", "aiohttp")))
+        assertTrue(logged.any { it.contains("ZIP Vault Sealed") })
+        assertTrue(logged.any { it.contains("ZIP Running for SR") })
+        assertTrue(logged.any { it.contains("Auto-Cycle LIVE") })
     }
 
     @Test
@@ -125,7 +175,7 @@ class ExampleUnitTest {
         )
         val autoInstalled = mutableListOf<String>()
         val logged = mutableListOf<String>()
-        TermuxScriptRunner.runPreMenuPhase(
+        TermuxScriptRunner.runAutoCycle(
             plan = samplePlan,
             onAutoInstallModule = { mod -> autoInstalled.add(mod) }
         ) { _, _, msg -> logged.add(msg) }

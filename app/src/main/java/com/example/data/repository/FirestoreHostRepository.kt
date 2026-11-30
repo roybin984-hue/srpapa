@@ -20,6 +20,7 @@ import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
@@ -72,28 +73,59 @@ class FirestoreHostRepository(
     fun observeHostedFiles(userId: String): Flow<List<HostedFile>> = flow {
         val uid = requireUserId()
         check(uid == userId) { "Signed-in user mismatch." }
-        val path = "users/$uid/hostedFiles"
-        emitAll(
-            db.collection("users").document(uid)
-                .collection("hostedFiles")
-                .snapshots()
-                .map { snapshot ->
-                    snapshot.toObjects(
-                        HostedFile::class.java,
-                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+        val userPath = "users/$uid/hostedFiles"
+        val userFilesFlow = db.collection("users").document(uid)
+            .collection("hostedFiles")
+            .snapshots()
+            .map { snapshot ->
+                snapshot.toObjects(
+                    HostedFile::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                )
+            }
+            .catch { error ->
+                val firestoreError = generateSequence(error) { it.cause }
+                    .filterIsInstance<FirebaseFirestoreException>()
+                    .firstOrNull()
+                if (firestoreError == null && error is CancellationException) throw error
+                val exceptionToLog = firestoreError ?: (error as? Exception)
+                if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+                    handleFirestoreError(exceptionToLog, OperationType.LIST, userPath)
+                }
+                throw error
+            }
+
+        val sharedFilesFlow = db.collection("sharedPayloads")
+            .snapshots()
+            .map { snapshot ->
+                snapshot.documents.mapNotNull { doc ->
+                    val uploadedBy = doc.getString("uploadedBy") ?: return@mapNotNull null
+                    HostedFile(
+                        id = doc.id,
+                        userId = uploadedBy,
+                        fileName = doc.getString("fileName") ?: "payload.zip",
+                        mimeType = doc.getString("mimeType") ?: "application/octet-stream",
+                        sizeBytes = (doc.get("sizeBytes") as? Number)?.toLong() ?: 0L,
+                        sha256Hash = doc.getString("sha256Hash") ?: "",
+                        encryptedPayload = doc.getString("encryptedPayload") ?: "",
+                        encryptionIv = doc.getString("encryptionIv") ?: "",
+                        active = doc.getBoolean("active") ?: true,
+                        createdAt = doc.getTimestamp("createdAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE),
+                        updatedAt = doc.getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                     )
                 }
-                .catch { error ->
-                    val firestoreError = generateSequence(error) { it.cause }
-                        .filterIsInstance<FirebaseFirestoreException>()
-                        .firstOrNull()
-                    if (firestoreError == null && error is CancellationException) throw error
-                    val exceptionToLog = firestoreError ?: (error as? Exception)
-                    if (exceptionToLog != null && auth.currentUser?.uid == uid) {
-                        handleFirestoreError(exceptionToLog, OperationType.LIST, path)
-                    }
-                    throw error
-                }
+            }
+            .catch { error ->
+                if (error is CancellationException) throw error
+                emit(emptyList())
+            }
+
+        emitAll(
+            combine(sharedFilesFlow, userFilesFlow) { shared, personal ->
+                (shared + personal)
+                    .distinctBy { it.id }
+                    .sortedByDescending { it.updatedAt?.seconds ?: 0L }
+            }
         )
     }
 
@@ -252,7 +284,8 @@ class FirestoreHostRepository(
         envelope: EncryptedEnvelope,
         existingFileIdsToDeactivate: List<String>
     ): Result<Unit> {
-        val docPath = "users/$userId/hostedFiles/$fileId"
+        val isShared = fileId.startsWith(SHARED_PREFIX)
+        val docPath = if (isShared) "sharedPayloads/$fileId" else "users/$userId/hostedFiles/$fileId"
         return try {
             val uid = requireUserId()
             check(uid == userId) { "Signed-in user mismatch." }
@@ -262,9 +295,14 @@ class FirestoreHostRepository(
             require(envelope.ciphertextBase64.isNotEmpty()) { "Encrypted payload is empty" }
             require(envelope.sha256Hex.length == 64) { "Invalid SHA-256 digest" }
 
-            val filesCol = db.collection("users").document(uid).collection("hostedFiles")
-            val fileDocRef = filesCol.document(fileId)
+            val targetCol = if (isShared) {
+                db.collection("sharedPayloads")
+            } else {
+                db.collection("users").document(uid).collection("hostedFiles")
+            }
+            val fileDocRef = targetCol.document(fileId)
             val isChunked = envelope.ciphertextBase64.length > INLINE_CIPHER_MAX_CHARS
+            val ownerFieldName = if (isShared) "uploadedBy" else "userId"
 
             if (isChunked) {
                 val chunks = envelope.ciphertextBase64.chunked(CHUNK_SIZE_CHARS)
@@ -276,7 +314,7 @@ class FirestoreHostRepository(
                         chunkBatch.set(
                             fileDocRef.collection("chunks").document(chunkId),
                             mapOf(
-                                "userId" to uid,
+                                ownerFieldName to uid,
                                 "fileId" to fileId,
                                 "chunkIndex" to index.toLong(),
                                 "data" to chunkData
@@ -289,17 +327,20 @@ class FirestoreHostRepository(
 
             val batch = db.batch()
 
-            for (oldId in existingFileIdsToDeactivate) {
-                if (oldId != fileId && oldId.matches(ID_REGEX)) {
-                    batch.update(
-                        filesCol.document(oldId),
-                        mapOf("active" to false, "updatedAt" to FieldValue.serverTimestamp())
-                    )
+            if (!isShared) {
+                val personalCol = db.collection("users").document(uid).collection("hostedFiles")
+                for (oldId in existingFileIdsToDeactivate) {
+                    if (oldId != fileId && oldId.matches(ID_REGEX) && !oldId.startsWith(SHARED_PREFIX)) {
+                        batch.update(
+                            personalCol.document(oldId),
+                            mapOf("active" to false, "updatedAt" to FieldValue.serverTimestamp())
+                        )
+                    }
                 }
             }
 
             val payload = mapOf(
-                "userId" to uid,
+                ownerFieldName to uid,
                 "fileName" to fileName.trim().take(128),
                 "mimeType" to mimeType.ifBlank { "application/octet-stream" }.take(128),
                 "sizeBytes" to sizeBytes,
@@ -336,9 +377,12 @@ class FirestoreHostRepository(
         if (file.encryptedPayload != CHUNKED_MARKER) return file.encryptedPayload
         val uid = requireUserId()
         check(uid == userId) { "Signed-in user mismatch." }
-        val snap = db.collection("users").document(uid)
-            .collection("hostedFiles").document(file.id)
-            .collection("chunks")
+        val docRef = if (file.id.startsWith(SHARED_PREFIX)) {
+            db.collection("sharedPayloads").document(file.id)
+        } else {
+            db.collection("users").document(uid).collection("hostedFiles").document(file.id)
+        }
+        val snap = docRef.collection("chunks")
             .orderBy("chunkIndex", Query.Direction.ASCENDING)
             .get()
             .await()
@@ -346,14 +390,18 @@ class FirestoreHostRepository(
     }
 
     suspend fun deleteHostedFile(userId: String, fileId: String, wasActive: Boolean): Result<Unit> {
-        val docPath = "users/$userId/hostedFiles/$fileId"
+        val isShared = fileId.startsWith(SHARED_PREFIX)
+        val docPath = if (isShared) "sharedPayloads/$fileId" else "users/$userId/hostedFiles/$fileId"
         return try {
             val uid = requireUserId()
             check(uid == userId) { "Signed-in user mismatch." }
             require(fileId.matches(ID_REGEX)) { "Invalid file ID" }
 
-            val fileRef = db.collection("users").document(uid)
-                .collection("hostedFiles").document(fileId)
+            val fileRef = if (isShared) {
+                db.collection("sharedPayloads").document(fileId)
+            } else {
+                db.collection("users").document(uid).collection("hostedFiles").document(fileId)
+            }
             val chunkDocs = fileRef.collection("chunks").get().await().documents
             if (chunkDocs.isNotEmpty()) {
                 chunkDocs.chunked(25).forEach { group ->
@@ -540,6 +588,7 @@ class FirestoreHostRepository(
         private const val INLINE_CIPHER_MAX_CHARS = 700_000
         private const val CHUNK_SIZE_CHARS = 500_000
         private const val CHUNKED_MARKER = "CHUNKED"
+        private const val SHARED_PREFIX = "shared_"
         private val ID_REGEX = Regex("^[a-zA-Z0-9_\\-]+$")
         private val COUPON_REGEX = Regex("^[A-Z0-9\\-]{3,40}$")
     }
