@@ -1,0 +1,6 @@
+{
+  "name": "SR TermHost",
+  "description": "Encrypted Termux-style automated terminal host with Firebase cloud sync, vault lock, and maintenance mode.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

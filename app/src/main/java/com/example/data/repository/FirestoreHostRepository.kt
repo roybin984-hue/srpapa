@@ -1,0 +1,349 @@
+package com.example.data.repository
+
+import android.content.Context
+import com.example.R
+import com.example.data.model.HostConfig
+import com.example.data.model.HostedFile
+import com.example.data.model.LogLevel
+import com.example.data.model.LogSource
+import com.example.data.model.TerminalLogEntry
+import com.example.security.EncryptedEnvelope
+import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.DocumentSnapshot
+import com.google.firebase.firestore.FieldValue
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.snapshots
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.tasks.await
+import kotlin.coroutines.cancellation.CancellationException
+
+class FirestoreHostRepository(
+    private val db: FirebaseFirestore,
+    private val auth: FirebaseAuth = Firebase.auth
+) {
+    constructor(context: Context) : this(
+        FirebaseFirestore.getInstance(
+            context.applicationContext.getString(R.string.firestore_database_id)
+        )
+    )
+
+    private fun requireUserId(): String =
+        auth.currentUser?.uid
+            ?: throw IllegalStateException("User must be signed in with Google before accessing Firestore.")
+
+    fun observeConfig(userId: String): Flow<HostConfig?> = flow {
+        val uid = requireUserId()
+        check(uid == userId) { "Signed-in user mismatch." }
+        val docPath = "users/$uid/config/$CONFIG_DOC_ID"
+        emitAll(
+            db.collection("users").document(uid)
+                .collection("config").document(CONFIG_DOC_ID)
+                .snapshots()
+                .map { snapshot ->
+                    if (!snapshot.exists()) null
+                    else snapshot.toObject(
+                        HostConfig::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    )
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val exceptionToLog = firestoreError ?: (error as? Exception)
+                    if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+                        handleFirestoreError(exceptionToLog, OperationType.GET, docPath)
+                    }
+                    throw error
+                }
+        )
+    }
+
+    fun observeHostedFiles(userId: String): Flow<List<HostedFile>> = flow {
+        val uid = requireUserId()
+        check(uid == userId) { "Signed-in user mismatch." }
+        val path = "users/$uid/hostedFiles"
+        emitAll(
+            db.collection("users").document(uid)
+                .collection("hostedFiles")
+                .snapshots()
+                .map { snapshot ->
+                    snapshot.toObjects(
+                        HostedFile::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    )
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val exceptionToLog = firestoreError ?: (error as? Exception)
+                    if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+                        handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+                    }
+                    throw error
+                }
+        )
+    }
+
+    fun observeLogs(userId: String): Flow<List<TerminalLogEntry>> = flow {
+        val uid = requireUserId()
+        check(uid == userId) { "Signed-in user mismatch." }
+        val path = "users/$uid/logs"
+        emitAll(
+            db.collection("users").document(uid)
+                .collection("logs")
+                .orderBy("createdAt", Query.Direction.DESCENDING)
+                .limit(60)
+                .snapshots()
+                .map { snapshot ->
+                    snapshot.toObjects(
+                        TerminalLogEntry::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    ).reversed()
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val exceptionToLog = firestoreError ?: (error as? Exception)
+                    if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+                        handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+                    }
+                    throw error
+                }
+        )
+    }
+
+    suspend fun ensureDefaultConfig(userId: String): Result<Unit> {
+        val docPath = "users/$userId/config/$CONFIG_DOC_ID"
+        return try {
+            val uid = requireUserId()
+            check(uid == userId) { "Signed-in user mismatch." }
+            val ref = db.collection("users").document(uid)
+                .collection("config").document(CONFIG_DOC_ID)
+            val snap = ref.get().await()
+            if (!snap.exists()) {
+                val payload = mapOf(
+                    "userId" to uid,
+                    "operatorName" to "SR",
+                    "nodeName" to "SR-NODE-01",
+                    "onlineConnected" to true,
+                    "hostRunning" to false,
+                    "vaultLocked" to false,
+                    "maintenanceMode" to false,
+                    "maintenanceMessage" to "System under scheduled maintenance by SR",
+                    "activeFileId" to "",
+                    "hostPort" to 8090L,
+                    "autoInstalled" to false,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                ref.set(payload).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun updateConfigFields(
+        userId: String,
+        operatorName: String? = null,
+        nodeName: String? = null,
+        onlineConnected: Boolean? = null,
+        hostRunning: Boolean? = null,
+        vaultLocked: Boolean? = null,
+        maintenanceMode: Boolean? = null,
+        maintenanceMessage: String? = null,
+        activeFileId: String? = null,
+        hostPort: Long? = null,
+        autoInstalled: Boolean? = null
+    ): Result<Unit> {
+        val docPath = "users/$userId/config/$CONFIG_DOC_ID"
+        return try {
+            val uid = requireUserId()
+            check(uid == userId) { "Signed-in user mismatch." }
+
+            val updates = mutableMapOf<String, Any>(
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            operatorName?.let {
+                val clean = it.trim().ifEmpty { "SR" }.take(50)
+                updates["operatorName"] = clean
+            }
+            nodeName?.let {
+                val clean = it.trim().ifEmpty { "SR-NODE-01" }.take(64)
+                updates["nodeName"] = clean
+            }
+            onlineConnected?.let { updates["onlineConnected"] = it }
+            hostRunning?.let { updates["hostRunning"] = it }
+            vaultLocked?.let { updates["vaultLocked"] = it }
+            maintenanceMode?.let { updates["maintenanceMode"] = it }
+            maintenanceMessage?.let { updates["maintenanceMessage"] = it.trim().take(200) }
+            activeFileId?.let { updates["activeFileId"] = it.take(128) }
+            hostPort?.let {
+                require(it in 1024L..65535L) { "Port must be between 1024 and 65535" }
+                updates["hostPort"] = it
+            }
+            autoInstalled?.let { updates["autoInstalled"] = it }
+
+            val ref = db.collection("users").document(uid)
+                .collection("config").document(CONFIG_DOC_ID)
+            ref.update(updates).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun uploadAndActivateFile(
+        userId: String,
+        fileId: String,
+        fileName: String,
+        mimeType: String,
+        sizeBytes: Long,
+        envelope: EncryptedEnvelope,
+        existingFileIdsToDeactivate: List<String>
+    ): Result<Unit> {
+        val docPath = "users/$userId/hostedFiles/$fileId"
+        return try {
+            val uid = requireUserId()
+            check(uid == userId) { "Signed-in user mismatch." }
+            require(fileId.matches(ID_REGEX)) { "Invalid file ID format" }
+            require(fileName.isNotBlank() && fileName.length <= 128) { "Invalid filename length" }
+            require(sizeBytes in 0L..700_000L) { "File exceeds 700 KB encrypted vault limit" }
+            require(envelope.ciphertextBase64.length in 1..950_000) { "Encrypted payload too large" }
+            require(envelope.sha256Hex.length == 64) { "Invalid SHA-256 digest" }
+
+            val filesCol = db.collection("users").document(uid).collection("hostedFiles")
+            val batch = db.batch()
+
+            for (oldId in existingFileIdsToDeactivate) {
+                if (oldId != fileId && oldId.matches(ID_REGEX)) {
+                    batch.update(
+                        filesCol.document(oldId),
+                        mapOf("active" to false, "updatedAt" to FieldValue.serverTimestamp())
+                    )
+                }
+            }
+
+            val payload = mapOf(
+                "userId" to uid,
+                "fileName" to fileName.trim().take(128),
+                "mimeType" to mimeType.ifBlank { "application/octet-stream" }.take(128),
+                "sizeBytes" to sizeBytes,
+                "sha256Hash" to envelope.sha256Hex,
+                "encryptedPayload" to envelope.ciphertextBase64,
+                "encryptionIv" to envelope.ivBase64,
+                "active" to true,
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            batch.set(filesCol.document(fileId), payload)
+
+            val configRef = db.collection("users").document(uid)
+                .collection("config").document(CONFIG_DOC_ID)
+            batch.update(
+                configRef,
+                mapOf(
+                    "activeFileId" to fileId,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+
+            batch.commit().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteHostedFile(userId: String, fileId: String, wasActive: Boolean): Result<Unit> {
+        val docPath = "users/$userId/hostedFiles/$fileId"
+        return try {
+            val uid = requireUserId()
+            check(uid == userId) { "Signed-in user mismatch." }
+            require(fileId.matches(ID_REGEX)) { "Invalid file ID" }
+
+            val batch = db.batch()
+            val fileRef = db.collection("users").document(uid)
+                .collection("hostedFiles").document(fileId)
+            batch.delete(fileRef)
+
+            if (wasActive) {
+                val configRef = db.collection("users").document(uid)
+                    .collection("config").document(CONFIG_DOC_ID)
+                batch.update(
+                    configRef,
+                    mapOf(
+                        "activeFileId" to "",
+                        "hostRunning" to false,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }
+            batch.commit().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun appendLog(
+        userId: String,
+        level: LogLevel,
+        source: LogSource,
+        message: String
+    ): Result<Unit> {
+        val logsPath = "users/$userId/logs"
+        return try {
+            val uid = requireUserId()
+            check(uid == userId) { "Signed-in user mismatch." }
+            val cleanMessage = message.trim().ifEmpty { "(empty)" }.take(500)
+            val docRef = db.collection("users").document(uid).collection("logs").document()
+            val payload = mapOf(
+                "userId" to uid,
+                "level" to level.name,
+                "source" to source.name,
+                "message" to cleanMessage,
+                "createdAt" to FieldValue.serverTimestamp()
+            )
+            docRef.set(payload).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, logsPath)
+            Result.failure(e)
+        }
+    }
+
+    companion object {
+        const val CONFIG_DOC_ID = "main"
+        private val ID_REGEX = Regex("^[a-zA-Z0-9_\\-]+$")
+    }
+}

@@ -1,0 +1,186 @@
+{
+  "entities": {
+    "HostConfig": {
+      "title": "HostConfig",
+      "description": "User-scoped host runtime state, SR operator identity, lock state, and maintenance mode configuration.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated Firebase UID of the node owner."
+        },
+        "operatorName": {
+          "type": "string",
+          "description": "Pre-set operator identity (defaults to SR)."
+        },
+        "nodeName": {
+          "type": "string",
+          "description": "Node identifier for the terminal host."
+        },
+        "onlineConnected": {
+          "type": "boolean",
+          "description": "Whether the online cloud bridge is connected."
+        },
+        "hostRunning": {
+          "type": "boolean",
+          "description": "Whether the single-file host daemon is running."
+        },
+        "vaultLocked": {
+          "type": "boolean",
+          "description": "Whether the encrypted vault and host are locked."
+        },
+        "maintenanceMode": {
+          "type": "boolean",
+          "description": "Whether maintenance mode (HTTP 503) is enabled."
+        },
+        "maintenanceMessage": {
+          "type": "string",
+          "description": "Custom maintenance mode banner message."
+        },
+        "activeFileId": {
+          "type": "string",
+          "description": "Document ID of the single currently hosted file."
+        },
+        "hostPort": {
+          "type": "integer",
+          "description": "Localhost HTTP daemon port (1024-65535)."
+        },
+        "autoInstalled": {
+          "type": "boolean",
+          "description": "Whether Termux-style sandbox modules have finished auto-installation."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when config was initialized (FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest update (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": [
+        "userId",
+        "operatorName",
+        "nodeName",
+        "onlineConnected",
+        "hostRunning",
+        "vaultLocked",
+        "maintenanceMode",
+        "maintenanceMessage",
+        "activeFileId",
+        "hostPort",
+        "autoInstalled",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "HostedFile": {
+      "title": "HostedFile",
+      "description": "AES-256-GCM encrypted single hosted payload synced via Firebase.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated Firebase UID of the file owner."
+        },
+        "fileName": {
+          "type": "string",
+          "description": "Original filename displayed inside the app vault only."
+        },
+        "mimeType": {
+          "type": "string",
+          "description": "Content MIME type served by the host daemon."
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "description": "Plaintext byte length (max 700000)."
+        },
+        "sha256Hash": {
+          "type": "string",
+          "description": "64-char hex SHA-256 checksum of the plaintext file."
+        },
+        "encryptedPayload": {
+          "type": "string",
+          "description": "Base64-encoded AES-256-GCM ciphertext."
+        },
+        "encryptionIv": {
+          "type": "string",
+          "description": "Base64-encoded 12-byte GCM initialization vector."
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether this file is the sole active hosted payload."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when file was uploaded (FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when file was updated (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": [
+        "userId",
+        "fileName",
+        "mimeType",
+        "sizeBytes",
+        "sha256Hash",
+        "encryptedPayload",
+        "encryptionIv",
+        "active",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TerminalLogEntry": {
+      "title": "TerminalLogEntry",
+      "description": "Termux-style audit log entry persisted per user.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated Firebase UID."
+        },
+        "level": {
+          "type": "string",
+          "enum": ["INFO", "SUCCESS", "WARN", "ERROR", "SEC"],
+          "description": "Severity tag for terminal rendering."
+        },
+        "source": {
+          "type": "string",
+          "enum": ["PKG", "HOST", "CLOUD", "VAULT", "MAINT", "TERM"],
+          "description": "Subsystem tag."
+        },
+        "message": {
+          "type": "string",
+          "description": "Formatted log line."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the log event (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": ["userId", "level", "source", "message", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/config/{configId}": {
+      "schema": { "$ref": "#/entities/HostConfig" },
+      "description": "User-isolated terminal host configuration and online/maintenance/lock state."
+    },
+    "/users/{userId}/hostedFiles/{fileId}": {
+      "schema": { "$ref": "#/entities/HostedFile" },
+      "description": "User-isolated AES-256-GCM encrypted hosted file records."
+    },
+    "/users/{userId}/logs/{logId}": {
+      "schema": { "$ref": "#/entities/TerminalLogEntry" },
+      "description": "User-isolated Termux audit and lifecycle logs."
+    }
+  }
+}

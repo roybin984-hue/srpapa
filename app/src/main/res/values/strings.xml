@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">SR TermHost</string>
+    <string name="default_operator_name">SR</string>
+    <string name="default_node_name">SR-NODE-01</string>
+    <string name="vault_locked_title">Vault Locked</string>
+    <string name="vault_locked_subtitle">Host payload wiped from memory. Only operator SR can unlock.</string>
+    <string name="maintenance_banner_title">Maintenance Mode Active</string>
+</resources>

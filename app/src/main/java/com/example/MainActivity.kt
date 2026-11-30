@@ -1,0 +1,286 @@
+package com.example
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.credentials.CredentialManager
+import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.auth.attemptAutoSignIn
+import com.example.data.model.HostConfig
+import com.example.data.model.UiState
+import com.example.data.repository.FirestoreHostDataStore
+import com.example.data.repository.FirestoreHostRepository
+import com.example.data.repository.GuestHostDataStore
+import com.example.security.CryptoVaultManager
+import com.example.server.TermuxAutoBootstrapper
+import com.example.service.HostForegroundService
+import com.example.ui.HostViewModel
+import com.example.ui.components.NodeSettingsDialog
+import com.example.ui.components.VaultLockOverlay
+import com.example.ui.screens.TerminalScreen
+import com.example.ui.theme.ObsidianBg
+import com.example.ui.theme.SRTermHostTheme
+import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.auth
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent {
+            SRTermHostTheme {
+                HostRoot()
+            }
+        }
+    }
+}
+
+@Composable
+fun HostRoot() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val credentialManager = remember(context) { CredentialManager.create(context) }
+    var firebaseUser by remember { mutableStateOf(Firebase.auth.currentUser) }
+
+    DisposableEffect(Unit) {
+        val listener = FirebaseAuth.AuthStateListener { auth ->
+            firebaseUser = auth.currentUser
+        }
+        Firebase.auth.addAuthStateListener(listener)
+        onDispose { Firebase.auth.removeAuthStateListener(listener) }
+    }
+
+    // Silent Credential Manager check only (no sign-up or login UI ever shown)
+    LaunchedEffect(Unit) {
+        attemptAutoSignIn(
+            context = context,
+            credentialManager = credentialManager,
+            onAuthSuccess = { firebaseUser = Firebase.auth.currentUser },
+            onUnauthenticated = { /* Stay cleanly in Guest Mode */ },
+            scope = scope
+        )
+    }
+
+    val activeUid = firebaseUser?.uid
+    key(activeUid ?: GuestHostDataStore.GUEST_UID) {
+        HostAppShell(authenticatedUid = activeUid)
+    }
+}
+
+@Composable
+fun HostAppShell(authenticatedUid: String?) {
+    val context = LocalContext.current
+    val vaultManager = remember(context) { CryptoVaultManager(context) }
+    val storeKey = authenticatedUid ?: GuestHostDataStore.GUEST_UID
+
+    val viewModel: HostViewModel = viewModel(
+        key = storeKey,
+        factory = viewModelFactory {
+            initializer {
+                val app = checkNotNull(this[APPLICATION_KEY]) {
+                    "APPLICATION_KEY missing from CreationExtras"
+                }
+                val vault = CryptoVaultManager(app)
+                val dataStore = if (authenticatedUid != null) {
+                    FirestoreHostDataStore(FirestoreHostRepository(app), authenticatedUid)
+                } else {
+                    GuestHostDataStore(app, vault)
+                }
+                HostViewModel(
+                    dataStore = dataStore,
+                    vault = vault,
+                    bootstrapper = TermuxAutoBootstrapper(app),
+                    currentUserId = storeKey
+                )
+            }
+        }
+    )
+
+    val configState by viewModel.configState.collectAsStateWithLifecycle()
+    val filesState by viewModel.filesState.collectAsStateWithLifecycle()
+    val consoleLines by viewModel.consoleLines.collectAsStateWithLifecycle()
+    val packages by viewModel.packages.collectAsStateWithLifecycle()
+    val bootstrapping by viewModel.bootstrapping.collectAsStateWithLifecycle()
+    val boundPort by viewModel.boundPort.collectAsStateWithLifecycle()
+    val serverActive by viewModel.serverActive.collectAsStateWithLifecycle()
+    val actionBanner by viewModel.actionBanner.collectAsStateWithLifecycle()
+    val hasCustomPin by viewModel.hasCustomPin.collectAsStateWithLifecycle()
+    val keepAlive24x7 by viewModel.keepAlive24x7.collectAsStateWithLifecycle()
+    val pendingRunnerPlan by viewModel.pendingRunnerPlan.collectAsStateWithLifecycle()
+
+    var showSettingsDialog by rememberSaveable { mutableStateOf(false) }
+
+    // Optional notification permission on API 33+; if denied, 24/7 ForegroundService still runs cleanly
+    var notificationAsked by rememberSaveable { mutableStateOf(false) }
+    val notificationPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ -> }
+
+    val snackbarHostState = remember { SnackbarHostState() }
+    LaunchedEffect(actionBanner) {
+        actionBanner?.let { msg ->
+            snackbarHostState.showSnackbar(msg)
+            viewModel.clearBanner()
+        }
+    }
+
+    val config = when (val st = configState) {
+        is UiState.Success -> st.data
+        is UiState.Error -> HostConfig(userId = storeKey, operatorName = "SR")
+        UiState.Loading -> null
+    }
+
+    val hostedFiles = (filesState as? UiState.Success)?.data ?: emptyList()
+    val activeFile = config?.let { cfg ->
+        hostedFiles.firstOrNull { it.id == cfg.activeFileId }
+            ?: hostedFiles.firstOrNull { it.active }
+            ?: hostedFiles.firstOrNull()
+    }
+
+    LaunchedEffect(serverActive, keepAlive24x7, boundPort, activeFile?.fileName, config?.maintenanceMode, config?.vaultLocked) {
+        val unlocked = config?.vaultLocked != true
+        if (serverActive && keepAlive24x7 && unlocked) {
+            if (!notificationAsked && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                notificationAsked = true
+                val granted = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+                if (!granted) {
+                    notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }
+            HostForegroundService.start24x7(
+                context = context,
+                port = boundPort.takeIf { it > 0 } ?: 8090,
+                fileName = activeFile?.fileName ?: "Encrypted Sandbox",
+                maintenance = config?.maintenanceMode == true
+            )
+        } else {
+            HostForegroundService.stop24x7(context)
+        }
+    }
+
+    if (config == null) {
+        Box(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.Center
+        ) {
+            CircularProgressIndicator()
+        }
+        return
+    }
+
+    if (config.vaultLocked) {
+        VaultLockOverlay(
+            operatorName = "SR",
+            maintenanceMode = config.maintenanceMode,
+            hasCustomPin = hasCustomPin,
+            onUnlock = { pin, resumeHost ->
+                viewModel.unlockVault(pin, autoResumeHost = resumeHost)
+            }
+        )
+        return
+    }
+
+    Scaffold(
+        modifier = Modifier.fillMaxSize(),
+        containerColor = ObsidianBg,
+        contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom),
+        snackbarHost = {
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier.navigationBarsPadding()
+            )
+        }
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+            contentAlignment = Alignment.TopCenter
+        ) {
+            TerminalScreen(
+                config = config,
+                activeFile = activeFile,
+                consoleLines = consoleLines,
+                packages = packages,
+                bootstrapping = bootstrapping,
+                serverActive = serverActive,
+                boundPort = boundPort,
+                keepAlive24x7 = keepAlive24x7,
+                isCloudSynced = viewModel.isCloudSynced,
+                pendingRunnerPlan = pendingRunnerPlan,
+                onSelectRunnerOption = viewModel::selectRunnerMenuOption,
+                onRunActiveFile = viewModel::runActiveFile,
+                onExecuteCommand = viewModel::executeTerminalCommand,
+                onStartHost = viewModel::startHost,
+                onStopHost = viewModel::stopHost,
+                onRestartHost = viewModel::restartHost,
+                onLockVault = viewModel::lockVault,
+                onToggleMaintenance = viewModel::toggleMaintenanceMode,
+                onOpenSettings = { showSettingsDialog = true },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .widthIn(max = 840.dp)
+            )
+        }
+    }
+
+    if (showSettingsDialog) {
+        NodeSettingsDialog(
+            config = config,
+            packages = packages,
+            hasCustomPin = hasCustomPin,
+            keepAlive24x7 = keepAlive24x7,
+            isCloudSynced = viewModel.isCloudSynced,
+            privateVaultPath = vaultManager.getPrivateVaultPathDisplay(),
+            sealedCount = vaultManager.listSealedFileCount(),
+            onToggle24x7 = viewModel::toggleKeepAlive24x7,
+            onSaveSettings = viewModel::updateOperatorAndNodeSettings,
+            onSetPin = viewModel::setVaultPin,
+            onResetPin = viewModel::resetVaultPinToDefault,
+            onReinstallPackages = { viewModel.runAutoBootstrap(forceReinstall = true) },
+            onDismiss = { showSettingsDialog = false }
+        )
+    }
+}

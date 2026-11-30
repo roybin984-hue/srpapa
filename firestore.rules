@@ -1,0 +1,147 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidHostConfig(data) {
+      return data.userId is string && data.userId == request.auth.uid &&
+             data.operatorName is string && data.operatorName.size() >= 1 && data.operatorName.size() <= 50 &&
+             data.nodeName is string && data.nodeName.size() >= 1 && data.nodeName.size() <= 64 &&
+             data.onlineConnected is bool &&
+             data.hostRunning is bool &&
+             data.vaultLocked is bool &&
+             data.maintenanceMode is bool &&
+             data.maintenanceMessage is string && data.maintenanceMessage.size() <= 200 &&
+             data.activeFileId is string && data.activeFileId.size() <= 128 &&
+             data.hostPort is int && data.hostPort >= 1024 && data.hostPort <= 65535 &&
+             data.autoInstalled is bool &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidHostedFile(data) {
+      return data.userId is string && data.userId == request.auth.uid &&
+             data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 128 &&
+             data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 128 &&
+             data.sizeBytes is int && data.sizeBytes >= 0 && data.sizeBytes <= 700000 &&
+             data.sha256Hash is string && data.sha256Hash.size() == 64 &&
+             data.encryptedPayload is string && data.encryptedPayload.size() >= 1 && data.encryptedPayload.size() <= 950000 &&
+             data.encryptionIv is string && data.encryptionIv.size() >= 1 && data.encryptionIv.size() <= 64 &&
+             data.active is bool &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidTerminalLog(data) {
+      return data.userId is string && data.userId == request.auth.uid &&
+             data.level in ['INFO', 'SUCCESS', 'WARN', 'ERROR', 'SEC'] &&
+             data.source in ['PKG', 'HOST', 'CLOUD', 'VAULT', 'MAINT', 'TERM'] &&
+             data.message is string && data.message.size() >= 1 && data.message.size() <= 500 &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    match /users/{userId}/config/{configId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(configId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(configId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'operatorName', 'nodeName', 'onlineConnected',
+                         'hostRunning', 'vaultLocked', 'maintenanceMode',
+                         'maintenanceMessage', 'activeFileId', 'hostPort',
+                         'autoInstalled', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'operatorName', 'nodeName', 'onlineConnected',
+                         'hostRunning', 'vaultLocked', 'maintenanceMode',
+                         'maintenanceMessage', 'activeFileId', 'hostPort',
+                         'autoInstalled', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidHostConfig(incoming());
+
+      allow update: if isOwner(userId) &&
+                       isValidId(configId) &&
+                       isValidHostConfig(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'operatorName', 'nodeName', 'onlineConnected',
+                         'hostRunning', 'vaultLocked', 'maintenanceMode',
+                         'maintenanceMessage', 'activeFileId', 'hostPort',
+                         'autoInstalled', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(configId);
+    }
+
+    match /users/{userId}/hostedFiles/{fileId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(fileId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(fileId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'fileName', 'mimeType', 'sizeBytes',
+                         'sha256Hash', 'encryptedPayload', 'encryptionIv',
+                         'active', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'fileName', 'mimeType', 'sizeBytes',
+                         'sha256Hash', 'encryptedPayload', 'encryptionIv',
+                         'active', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidHostedFile(incoming());
+
+      allow update: if isOwner(userId) &&
+                       isValidId(fileId) &&
+                       isValidHostedFile(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'fileName', 'mimeType', 'sizeBytes',
+                         'sha256Hash', 'encryptedPayload', 'encryptionIv',
+                         'active', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(fileId);
+    }
+
+    match /users/{userId}/logs/{logId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(logId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(logId) &&
+                       incoming().keys().hasAll(['userId', 'level', 'source', 'message', 'createdAt']) &&
+                       incoming().keys().hasOnly(['userId', 'level', 'source', 'message', 'createdAt']) &&
+                       isValidTerminalLog(incoming());
+
+      allow update: if false;
+      allow delete: if isOwner(userId) && isValidId(logId);
+    }
+  }
+}
