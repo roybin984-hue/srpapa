@@ -2,7 +2,7 @@
   "entities": {
     "HostConfig": {
       "title": "HostConfig",
-      "description": "User-scoped host runtime state, SR operator identity, lock state, and maintenance mode configuration.",
+      "description": "User-scoped host runtime state, SR operator identity, lock state, credits, and maintenance mode configuration.",
       "type": "object",
       "properties": {
         "userId": {
@@ -11,7 +11,7 @@
         },
         "operatorName": {
           "type": "string",
-          "description": "Pre-set operator identity (defaults to SR)."
+          "description": "Pre-set locked operator identity (SR)."
         },
         "nodeName": {
           "type": "string",
@@ -47,7 +47,11 @@
         },
         "autoInstalled": {
           "type": "boolean",
-          "description": "Whether Termux-style sandbox modules have finished auto-installation."
+          "description": "Whether Termux-style sandbox modules and Python toolchains have finished auto-installation."
+        },
+        "credits": {
+          "type": "integer",
+          "description": "Available execution credits (1 credit = 1 run)."
         },
         "createdAt": {
           "type": "string",
@@ -167,12 +171,66 @@
         }
       },
       "required": ["userId", "level", "source", "message", "createdAt"]
+    },
+    "CouponCode": {
+      "title": "CouponCode",
+      "description": "Redeemable credit coupon (SR-GAMER-... or custom admin code) with configurable credit reward and max user limit.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "description": "Uppercase coupon code (e.g. SR-GAMER-8K4X9P)."
+        },
+        "createdBy": {
+          "type": "string",
+          "description": "Firebase UID of the admin/creator."
+        },
+        "creditsReward": {
+          "type": "integer",
+          "description": "Credits granted per redemption."
+        },
+        "maxUses": {
+          "type": "integer",
+          "description": "Maximum number of unique users allowed to redeem."
+        },
+        "usedCount": {
+          "type": "integer",
+          "description": "Current number of redemptions."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when coupon was created (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": ["code", "createdBy", "creditsReward", "maxUses", "usedCount", "createdAt"]
+    },
+    "CouponRedemption": {
+      "title": "CouponRedemption",
+      "description": "Per-user redemption lock ensuring one redemption per user per coupon.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated Firebase UID who redeemed the coupon."
+        },
+        "code": {
+          "type": "string",
+          "description": "Coupon code redeemed."
+        },
+        "redeemedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of redemption (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": ["userId", "code", "redeemedAt"]
     }
   },
   "firestore": {
     "/users/{userId}/config/{configId}": {
       "schema": { "$ref": "#/entities/HostConfig" },
-      "description": "User-isolated terminal host configuration and online/maintenance/lock state."
+      "description": "User-isolated terminal host configuration, credits, and online/maintenance/lock state."
     },
     "/users/{userId}/hostedFiles/{fileId}": {
       "schema": { "$ref": "#/entities/HostedFile" },
@@ -181,6 +239,14 @@
     "/users/{userId}/logs/{logId}": {
       "schema": { "$ref": "#/entities/TerminalLogEntry" },
       "description": "User-isolated Termux audit and lifecycle logs."
+    },
+    "/coupons/{couponCode}": {
+      "schema": { "$ref": "#/entities/CouponCode" },
+      "description": "Admin-generated redeemable credit coupons with per-coupon user limits."
+    },
+    "/coupons/{couponCode}/redemptions/{userId}": {
+      "schema": { "$ref": "#/entities/CouponRedemption" },
+      "description": "Per-user coupon redemption marker enforcing single use per user."
     }
   }
 }

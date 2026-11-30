@@ -21,6 +21,7 @@ data class HostConfig(
     val activeFileId: String = "",
     val hostPort: Long = 8090L,
     val autoInstalled: Boolean = false,
+    val credits: Long = 1L,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 )
@@ -49,6 +50,18 @@ data class TerminalLogEntry(
     val level: String = "INFO",
     val source: String = "TERM",
     val message: String = "",
+    @ServerTimestamp val createdAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
+data class CouponCode(
+    @DocumentId val id: String = "",
+    val code: String = "",
+    val createdBy: String = "",
+    val creditsReward: Long = 1L,
+    val maxUses: Long = 1L,
+    val usedCount: Long = 0L,
     @ServerTimestamp val createdAt: Timestamp? = null
 )
 

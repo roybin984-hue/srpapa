@@ -53,7 +53,9 @@ import com.example.security.CryptoVaultManager
 import com.example.server.TermuxAutoBootstrapper
 import com.example.service.HostForegroundService
 import com.example.ui.HostViewModel
+import com.example.ui.components.AdminPanelDialog
 import com.example.ui.components.NodeSettingsDialog
+import com.example.ui.components.RedeemCouponDialog
 import com.example.ui.components.VaultLockOverlay
 import com.example.ui.screens.TerminalScreen
 import com.example.ui.theme.ObsidianBg
@@ -146,6 +148,9 @@ fun HostAppShell(authenticatedUid: String?) {
     val hasCustomPin by viewModel.hasCustomPin.collectAsStateWithLifecycle()
     val keepAlive24x7 by viewModel.keepAlive24x7.collectAsStateWithLifecycle()
     val pendingRunnerPlan by viewModel.pendingRunnerPlan.collectAsStateWithLifecycle()
+    val couponsState by viewModel.couponsState.collectAsStateWithLifecycle()
+    val showAdminPanel by viewModel.showAdminPanel.collectAsStateWithLifecycle()
+    val showRedeemDialog by viewModel.showRedeemDialog.collectAsStateWithLifecycle()
 
     var showSettingsDialog by rememberSaveable { mutableStateOf(false) }
 
@@ -259,6 +264,7 @@ fun HostAppShell(authenticatedUid: String?) {
                 onLockVault = viewModel::lockVault,
                 onToggleMaintenance = viewModel::toggleMaintenanceMode,
                 onOpenSettings = { showSettingsDialog = true },
+                onOpenRedeem = viewModel::openRedeemDialog,
                 modifier = Modifier
                     .fillMaxSize()
                     .widthIn(max = 840.dp)
@@ -275,12 +281,41 @@ fun HostAppShell(authenticatedUid: String?) {
             isCloudSynced = viewModel.isCloudSynced,
             privateVaultPath = vaultManager.getPrivateVaultPathDisplay(),
             sealedCount = vaultManager.listSealedFileCount(),
+            onOpenRedeemCoupon = viewModel::openRedeemDialog,
             onToggle24x7 = viewModel::toggleKeepAlive24x7,
             onSaveSettings = viewModel::updateOperatorAndNodeSettings,
             onSetPin = viewModel::setVaultPin,
             onResetPin = viewModel::resetVaultPinToDefault,
             onReinstallPackages = { viewModel.runAutoBootstrap(forceReinstall = true) },
             onDismiss = { showSettingsDialog = false }
+        )
+    }
+
+    if (showRedeemDialog) {
+        RedeemCouponDialog(
+            currentCredits = config.credits,
+            onRedeem = viewModel::redeemCoupon,
+            onDismiss = viewModel::dismissRedeemDialog
+        )
+    }
+
+    if (showAdminPanel) {
+        val coupons = (couponsState as? UiState.Success)?.data ?: emptyList()
+        AdminPanelDialog(
+            config = config,
+            hostedFiles = hostedFiles,
+            coupons = coupons,
+            isCloudSynced = viewModel.isCloudSynced,
+            onUploadFileBytes = viewModel::uploadHostedFile,
+            onActivateFile = viewModel::activateExistingFile,
+            onDeleteFile = viewModel::deleteHostedFile,
+            onGenerateCoupon = viewModel::generateCoupon,
+            onDeleteCoupon = viewModel::deleteCoupon,
+            onAdjustCredits = viewModel::adjustCredits,
+            onToggleMaintenance = viewModel::toggleMaintenanceMode,
+            onLockVault = viewModel::lockVault,
+            onReinstallPackages = { viewModel.runAutoBootstrap(forceReinstall = true) },
+            onDismiss = viewModel::dismissAdminPanel
         )
     }
 }

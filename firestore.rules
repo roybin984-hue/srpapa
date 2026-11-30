@@ -18,6 +18,10 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidCouponCode(code) {
+      return code is string && code.size() >= 3 && code.size() <= 40 && code.matches('^[A-Z0-9\\-]+$');
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -38,6 +42,7 @@ service cloud.firestore {
              data.activeFileId is string && data.activeFileId.size() <= 128 &&
              data.hostPort is int && data.hostPort >= 1024 && data.hostPort <= 65535 &&
              data.autoInstalled is bool &&
+             (!('credits' in data) || (data.credits is int && data.credits >= 0 && data.credits <= 100000)) &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
@@ -79,7 +84,7 @@ service cloud.firestore {
                          'userId', 'operatorName', 'nodeName', 'onlineConnected',
                          'hostRunning', 'vaultLocked', 'maintenanceMode',
                          'maintenanceMessage', 'activeFileId', 'hostPort',
-                         'autoInstalled', 'createdAt', 'updatedAt'
+                         'autoInstalled', 'credits', 'createdAt', 'updatedAt'
                        ]) &&
                        isValidHostConfig(incoming());
 
@@ -92,7 +97,7 @@ service cloud.firestore {
                          'operatorName', 'nodeName', 'onlineConnected',
                          'hostRunning', 'vaultLocked', 'maintenanceMode',
                          'maintenanceMessage', 'activeFileId', 'hostPort',
-                         'autoInstalled', 'updatedAt'
+                         'autoInstalled', 'credits', 'updatedAt'
                        ]);
 
       allow delete: if isOwner(userId) && isValidId(configId);
@@ -142,6 +147,45 @@ service cloud.firestore {
 
       allow update: if false;
       allow delete: if isOwner(userId) && isValidId(logId);
+    }
+
+    match /coupons/{couponCode} {
+      allow list: if isSignedIn();
+      allow get: if isSignedIn() && isValidCouponCode(couponCode);
+
+      allow create: if isSignedIn() &&
+                       isValidCouponCode(couponCode) &&
+                       incoming().keys().hasAll(['code', 'createdBy', 'creditsReward', 'maxUses', 'usedCount', 'createdAt']) &&
+                       incoming().keys().hasOnly(['code', 'createdBy', 'creditsReward', 'maxUses', 'usedCount', 'createdAt']) &&
+                       incoming().code == couponCode &&
+                       incoming().createdBy == request.auth.uid &&
+                       incoming().creditsReward is int && incoming().creditsReward >= 1 && incoming().creditsReward <= 100000 &&
+                       incoming().maxUses is int && incoming().maxUses >= 1 && incoming().maxUses <= 10000 &&
+                       incoming().usedCount == 0 &&
+                       incoming().createdAt is timestamp && incoming().createdAt <= request.time;
+
+      allow update: if isSignedIn() &&
+                       isValidCouponCode(couponCode) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['usedCount']) &&
+                       incoming().usedCount is int &&
+                       incoming().usedCount == existing().usedCount + 1 &&
+                       existing().usedCount < existing().maxUses &&
+                       !exists(/databases/$(database)/documents/coupons/$(couponCode)/redemptions/$(request.auth.uid));
+
+      allow delete: if isSignedIn() && existing().createdBy == request.auth.uid;
+
+      match /redemptions/{userId} {
+        allow get: if isOwner(userId);
+        allow list: if false;
+        allow create: if isOwner(userId) &&
+                         isValidCouponCode(couponCode) &&
+                         incoming().keys().hasAll(['userId', 'code', 'redeemedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'code', 'redeemedAt']) &&
+                         incoming().userId == userId &&
+                         incoming().code == couponCode &&
+                         incoming().redeemedAt is timestamp && incoming().redeemedAt <= request.time;
+        allow update, delete: if false;
+      }
     }
   }
 }

@@ -93,4 +93,45 @@ class ExampleUnitTest {
         assertTrue(plan.menuOptions[0].label.contains("India"))
         assertTrue(plan.detectedNamePrompts.isNotEmpty())
     }
+
+    @Test
+    fun `termux script runner detects python version shebangs and auto installs required modules`() = runBlocking {
+        val versions = listOf(
+            "3.8" to "3.8.19",
+            "3.9" to "3.9.20",
+            "3.10" to "3.10.15",
+            "3.11" to "3.11.10",
+            "3.12" to "3.12.7",
+            "3.13" to "3.13.1"
+        )
+        for ((shortVer, fullVer) in versions) {
+            val pyScript = """
+                #!/usr/bin/env python$shortVer
+                import requests
+                from aiohttp import ClientSession
+                name = input("Enter your name: ")
+                print("Hello {NAME}")
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+
+            val plan = TermuxScriptRunner.analyzeFileForRunner("bot.py", pyScript)
+            assertEquals("Python $fullVer", plan.runtimeTag)
+            assertTrue(plan.requiredModules.contains("requests"))
+            assertTrue(plan.requiredModules.contains("aiohttp"))
+        }
+
+        val samplePlan = TermuxScriptRunner.analyzeFileForRunner(
+            "bot.py",
+            "#!/usr/bin/env python3.13\nimport pycryptodome\nimport colorama\n".toByteArray(Charsets.UTF_8)
+        )
+        val autoInstalled = mutableListOf<String>()
+        val logged = mutableListOf<String>()
+        TermuxScriptRunner.runPreMenuPhase(
+            plan = samplePlan,
+            onAutoInstallModule = { mod -> autoInstalled.add(mod) }
+        ) { _, _, msg -> logged.add(msg) }
+
+        assertEquals(listOf("pycryptodome", "colorama"), autoInstalled)
+        assertTrue(logged.any { it.contains("Python 3.13.1") })
+        assertTrue(logged.any { it.contains("Auto-installed/verified module 'pycryptodome'") })
+    }
 }

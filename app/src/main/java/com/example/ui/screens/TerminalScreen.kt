@@ -122,6 +122,7 @@ fun TerminalScreen(
     onLockVault: () -> Unit,
     onToggleMaintenance: (Boolean) -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenRedeem: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var commandText by remember { mutableStateOf("") }
@@ -439,13 +440,13 @@ fun TerminalScreen(
                         }
                     }
 
-                    // Subtle bottom status bar inside console showing active online payload + 24/7 AI guard
+                    // Subtle bottom status bar inside console showing active payload, clickable credits pill & 24/7 AI guard
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(SlateSurface.copy(alpha = 0.55f))
-                            .padding(horizontal = 14.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
@@ -460,6 +461,27 @@ fun TerminalScreen(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
                         )
+
+                        Surface(
+                            onClick = onOpenRedeem,
+                            shape = RoundedCornerShape(50),
+                            color = if (config.credits > 0) EmeraldContainer.copy(alpha = 0.75f) else CrimsonContainer.copy(alpha = 0.85f),
+                            border = BorderStroke(
+                                1.dp,
+                                if (config.credits > 0) EmeraldPrimary.copy(alpha = 0.85f) else CrimsonLock
+                            ),
+                            modifier = Modifier.testTag("redeem_credits_pill")
+                        ) {
+                            Text(
+                                text = "${config.credits} CR +",
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 11.sp,
+                                color = if (config.credits > 0) EmeraldPrimary else CrimsonLock,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
+                            )
+                        }
+
                         Text(
                             text = if (keepAlive24x7) "SR • AI-24/7" else "SR",
                             fontFamily = JetBrainsMonoFontFamily,
@@ -477,10 +499,7 @@ fun TerminalScreen(
             ) {
                 // START Pill
                 Button(
-                    onClick = {
-                        if (pendingRunnerPlan == null) onRunActiveFile()
-                        onStartHost()
-                    },
+                    onClick = onStartHost,
                     shape = RoundedCornerShape(50),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = EmeraldContainer.copy(alpha = 0.85f),

@@ -2,6 +2,7 @@ package com.example.data.repository
 
 import android.content.Context
 import com.example.R
+import com.example.data.model.CouponCode
 import com.example.data.model.HostConfig
 import com.example.data.model.HostedFile
 import com.example.data.model.LogLevel
@@ -96,6 +97,34 @@ class FirestoreHostRepository(
         )
     }
 
+    fun observeCoupons(userId: String): Flow<List<CouponCode>> = flow {
+        val uid = requireUserId()
+        check(uid == userId) { "Signed-in user mismatch." }
+        val path = "coupons"
+        emitAll(
+            db.collection("coupons")
+                .whereEqualTo("createdBy", uid)
+                .snapshots()
+                .map { snapshot ->
+                    snapshot.toObjects(
+                        CouponCode::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    )
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val exceptionToLog = firestoreError ?: (error as? Exception)
+                    if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+                        handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+                    }
+                    throw error
+                }
+        )
+    }
+
     fun observeLogs(userId: String): Flow<List<TerminalLogEntry>> = flow {
         val uid = requireUserId()
         check(uid == userId) { "Signed-in user mismatch." }
@@ -147,6 +176,7 @@ class FirestoreHostRepository(
                     "activeFileId" to "",
                     "hostPort" to 8090L,
                     "autoInstalled" to false,
+                    "credits" to 1L,
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
@@ -172,7 +202,8 @@ class FirestoreHostRepository(
         maintenanceMessage: String? = null,
         activeFileId: String? = null,
         hostPort: Long? = null,
-        autoInstalled: Boolean? = null
+        autoInstalled: Boolean? = null,
+        credits: Long? = null
     ): Result<Unit> {
         val docPath = "users/$userId/config/$CONFIG_DOC_ID"
         return try {
@@ -182,14 +213,8 @@ class FirestoreHostRepository(
             val updates = mutableMapOf<String, Any>(
                 "updatedAt" to FieldValue.serverTimestamp()
             )
-            operatorName?.let {
-                val clean = it.trim().ifEmpty { "SR" }.take(50)
-                updates["operatorName"] = clean
-            }
-            nodeName?.let {
-                val clean = it.trim().ifEmpty { "SR-NODE-01" }.take(64)
-                updates["nodeName"] = clean
-            }
+            operatorName?.let { updates["operatorName"] = it.trim().ifEmpty { "SR" }.take(50) }
+            nodeName?.let { updates["nodeName"] = it.trim().ifEmpty { "SR-NODE-01" }.take(64) }
             onlineConnected?.let { updates["onlineConnected"] = it }
             hostRunning?.let { updates["hostRunning"] = it }
             vaultLocked?.let { updates["vaultLocked"] = it }
@@ -201,6 +226,10 @@ class FirestoreHostRepository(
                 updates["hostPort"] = it
             }
             autoInstalled?.let { updates["autoInstalled"] = it }
+            credits?.let {
+                require(it in 0L..100000L) { "Credits out of bounds" }
+                updates["credits"] = it
+            }
 
             val ref = db.collection("users").document(uid)
                 .collection("config").document(CONFIG_DOC_ID)
@@ -313,6 +342,123 @@ class FirestoreHostRepository(
         }
     }
 
+    suspend fun createCoupon(
+        userId: String,
+        code: String,
+        creditsReward: Long,
+        maxUses: Long
+    ): Result<CouponCode> {
+        val cleanCode = code.trim().uppercase()
+        val docPath = "coupons/$cleanCode"
+        return try {
+            val uid = requireUserId()
+            check(uid == userId) { "Signed-in user mismatch." }
+            require(cleanCode.matches(COUPON_REGEX)) { "Invalid coupon code format (A-Z, 0-9, -)" }
+            require(creditsReward in 1L..100000L) { "Credits must be 1..100000" }
+            require(maxUses in 1L..10000L) { "Max users must be 1..10000" }
+
+            val payload = mapOf(
+                "code" to cleanCode,
+                "createdBy" to uid,
+                "creditsReward" to creditsReward,
+                "maxUses" to maxUses,
+                "usedCount" to 0L,
+                "createdAt" to FieldValue.serverTimestamp()
+            )
+            db.collection("coupons").document(cleanCode).set(payload).await()
+            Result.success(
+                CouponCode(
+                    id = cleanCode,
+                    code = cleanCode,
+                    createdBy = uid,
+                    creditsReward = creditsReward,
+                    maxUses = maxUses,
+                    usedCount = 0L
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteCoupon(userId: String, code: String): Result<Unit> {
+        val cleanCode = code.trim().uppercase()
+        val docPath = "coupons/$cleanCode"
+        return try {
+            val uid = requireUserId()
+            check(uid == userId) { "Signed-in user mismatch." }
+            db.collection("coupons").document(cleanCode).delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun redeemCoupon(userId: String, rawCode: String): Result<Long> {
+        val cleanCode = rawCode.trim().uppercase()
+        val docPath = "coupons/$cleanCode"
+        return try {
+            val uid = requireUserId()
+            check(uid == userId) { "Signed-in user mismatch." }
+            require(cleanCode.matches(COUPON_REGEX)) { "Invalid coupon format" }
+
+            val couponRef = db.collection("coupons").document(cleanCode)
+            val snap = couponRef.get().await()
+            if (!snap.exists()) {
+                return Result.failure(IllegalArgumentException("Coupon '$cleanCode' not found"))
+            }
+            val coupon = snap.toObject(CouponCode::class.java)
+                ?: return Result.failure(IllegalStateException("Invalid coupon record"))
+
+            if (coupon.usedCount >= coupon.maxUses) {
+                return Result.failure(IllegalStateException("Coupon usage limit (${coupon.maxUses}) reached"))
+            }
+
+            val redemptionRef = couponRef.collection("redemptions").document(uid)
+            val existingRedemption = redemptionRef.get().await()
+            if (existingRedemption.exists()) {
+                return Result.failure(IllegalStateException("You have already redeemed '$cleanCode'"))
+            }
+
+            val configRef = db.collection("users").document(uid)
+                .collection("config").document(CONFIG_DOC_ID)
+            val cfgSnap = configRef.get().await()
+            val curCredits = (cfgSnap.get("credits") as? Number)?.toLong() ?: 1L
+            val newCredits = (curCredits + coupon.creditsReward).coerceAtMost(100000L)
+
+            val batch = db.batch()
+            batch.update(couponRef, mapOf("usedCount" to coupon.usedCount + 1L))
+            batch.set(
+                redemptionRef,
+                mapOf(
+                    "userId" to uid,
+                    "code" to cleanCode,
+                    "redeemedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            batch.update(
+                configRef,
+                mapOf(
+                    "credits" to newCredits,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            batch.commit().await()
+            Result.success(coupon.creditsReward)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, docPath)
+            Result.failure(e)
+        }
+    }
+
     suspend fun appendLog(
         userId: String,
         level: LogLevel,
@@ -345,5 +491,6 @@ class FirestoreHostRepository(
     companion object {
         const val CONFIG_DOC_ID = "main"
         private val ID_REGEX = Regex("^[a-zA-Z0-9_\\-]+$")
+        private val COUPON_REGEX = Regex("^[A-Z0-9\\-]{3,40}$")
     }
 }

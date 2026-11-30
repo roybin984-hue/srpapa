@@ -18,6 +18,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AllInclusive
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ConfirmationNumber
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
@@ -67,6 +68,7 @@ fun NodeSettingsDialog(
     isCloudSynced: Boolean,
     privateVaultPath: String,
     sealedCount: Int,
+    onOpenRedeemCoupon: () -> Unit,
     onToggle24x7: (Boolean) -> Unit,
     onSaveSettings: (nodeName: String, maintMessage: String, portText: String) -> Unit,
     onSetPin: (String) -> Unit,
@@ -132,6 +134,53 @@ fun NodeSettingsDialog(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
+                    // Credits & Redeem Coupon Card
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = MaterialTheme.shapes.medium,
+                        color = TerminalBg,
+                        border = BorderStroke(1.dp, CyanSecondary.copy(alpha = 0.55f))
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Execution Credits", style = MaterialTheme.typography.labelLarge)
+                                    Text(
+                                        text = "1 Credit = 1 Run • Redeem code for more",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                StatusPill("${config.credits} CR", EmeraldContainer, EmeraldOnContainer)
+                            }
+                            Button(
+                                onClick = {
+                                    onDismiss()
+                                    onOpenRedeemCoupon()
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("settings_redeem_coupon_button"),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = CyanSecondary,
+                                    contentColor = TerminalBg
+                                )
+                            ) {
+                                Icon(Icons.Filled.ConfirmationNumber, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Redeem Coupon Code")
+                            }
+                        }
+                    }
+
                     // Online Sync & Sandbox Status
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
@@ -150,9 +199,9 @@ fun NodeSettingsDialog(
                                 Text("Firebase Online Sync", style = MaterialTheme.typography.labelLarge)
                                 Text(
                                     text = if (isCloudSynced) {
-                                        "Live Admin sync connected (add/delete synced)"
+                                        "Live cloud sync active (credits & files)"
                                     } else {
-                                        "Guest sandbox active (no sign-up needed)"
+                                        "Private guest sandbox active"
                                     },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -187,9 +236,9 @@ fun NodeSettingsDialog(
                             ) {
                                 Icon(Icons.Filled.AllInclusive, contentDescription = null, tint = EmeraldPrimary)
                                 Column {
-                                    Text("24/7 Background Host", style = MaterialTheme.typography.labelLarge)
+                                    Text("24/7 AI Auto-Guard", style = MaterialTheme.typography.labelLarge)
                                     Text(
-                                        text = "WakeLock + Foreground daemon even if permission denied",
+                                        text = "Auto-restarts on unexpected stop unless stopped manually",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -316,10 +365,9 @@ fun NodeSettingsDialog(
 
                     HorizontalDivider(color = SlateBorder)
 
-                    // APK & Storage Encryption Specs
                     Text("APK & Private Storage Encryption", style = MaterialTheme.typography.titleMedium)
                     SpecLine("Cipher", "AES-256-GCM (AndroidKeyStore)")
-                    SpecLine("APK Build", "R8 Shrinking + Obfuscation")
+                    SpecLine("Python", "3.8, 3.9, 3.10, 3.11, 3.12, 3.13 Ready")
                     SpecLine("Storage", "Private filesDir only ($sealedCount blobs, 0 external)")
                     SpecLine("Path", privateVaultPath)
 

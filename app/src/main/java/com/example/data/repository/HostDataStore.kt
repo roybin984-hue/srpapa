@@ -1,6 +1,7 @@
 package com.example.data.repository
 
 import android.content.Context
+import com.example.data.model.CouponCode
 import com.example.data.model.HostConfig
 import com.example.data.model.HostedFile
 import com.example.data.model.LogLevel
@@ -18,6 +19,7 @@ interface HostDataStore {
     val isGuestMode: Boolean
     fun observeConfig(): Flow<HostConfig?>
     fun observeHostedFiles(): Flow<List<HostedFile>>
+    fun observeCoupons(): Flow<List<CouponCode>>
     suspend fun ensureDefaultConfig(): Result<Unit>
     suspend fun updateConfigFields(
         operatorName: String? = null,
@@ -29,7 +31,8 @@ interface HostDataStore {
         maintenanceMessage: String? = null,
         activeFileId: String? = null,
         hostPort: Long? = null,
-        autoInstalled: Boolean? = null
+        autoInstalled: Boolean? = null,
+        credits: Long? = null
     ): Result<Unit>
 
     suspend fun uploadAndActivateFile(
@@ -42,6 +45,12 @@ interface HostDataStore {
     ): Result<Unit>
 
     suspend fun deleteHostedFile(fileId: String, wasActive: Boolean): Result<Unit>
+
+    suspend fun createCoupon(code: String, creditsReward: Long, maxUses: Long): Result<CouponCode>
+
+    suspend fun deleteCoupon(code: String): Result<Unit>
+
+    suspend fun redeemCoupon(rawCode: String): Result<Long>
 
     suspend fun appendLog(level: LogLevel, source: LogSource, message: String): Result<Unit>
 }
@@ -56,6 +65,8 @@ class FirestoreHostDataStore(
 
     override fun observeHostedFiles(): Flow<List<HostedFile>> = repo.observeHostedFiles(uid)
 
+    override fun observeCoupons(): Flow<List<CouponCode>> = repo.observeCoupons(uid)
+
     override suspend fun ensureDefaultConfig(): Result<Unit> = repo.ensureDefaultConfig(uid)
 
     override suspend fun updateConfigFields(
@@ -68,7 +79,8 @@ class FirestoreHostDataStore(
         maintenanceMessage: String?,
         activeFileId: String?,
         hostPort: Long?,
-        autoInstalled: Boolean?
+        autoInstalled: Boolean?,
+        credits: Long?
     ): Result<Unit> = repo.updateConfigFields(
         userId = uid,
         operatorName = operatorName,
@@ -80,7 +92,8 @@ class FirestoreHostDataStore(
         maintenanceMessage = maintenanceMessage,
         activeFileId = activeFileId,
         hostPort = hostPort,
-        autoInstalled = autoInstalled
+        autoInstalled = autoInstalled,
+        credits = credits
     )
 
     override suspend fun uploadAndActivateFile(
@@ -103,6 +116,15 @@ class FirestoreHostDataStore(
     override suspend fun deleteHostedFile(fileId: String, wasActive: Boolean): Result<Unit> =
         repo.deleteHostedFile(uid, fileId, wasActive)
 
+    override suspend fun createCoupon(code: String, creditsReward: Long, maxUses: Long): Result<CouponCode> =
+        repo.createCoupon(uid, code, creditsReward, maxUses)
+
+    override suspend fun deleteCoupon(code: String): Result<Unit> =
+        repo.deleteCoupon(uid, code)
+
+    override suspend fun redeemCoupon(rawCode: String): Result<Long> =
+        repo.redeemCoupon(uid, rawCode)
+
     override suspend fun appendLog(level: LogLevel, source: LogSource, message: String): Result<Unit> =
         repo.appendLog(uid, level, source, message)
 }
@@ -116,10 +138,13 @@ class GuestHostDataStore(
     private val prefs = context.applicationContext.getSharedPreferences("sr_guest_store", Context.MODE_PRIVATE)
     private val _config = MutableStateFlow(loadConfig())
     private val _files = MutableStateFlow(loadFiles())
+    private val _coupons = MutableStateFlow(loadCoupons())
 
     override fun observeConfig(): Flow<HostConfig?> = _config.asStateFlow()
 
     override fun observeHostedFiles(): Flow<List<HostedFile>> = _files.asStateFlow()
+
+    override fun observeCoupons(): Flow<List<CouponCode>> = _coupons.asStateFlow()
 
     override suspend fun ensureDefaultConfig(): Result<Unit> {
         val current = _config.value
@@ -168,7 +193,8 @@ class GuestHostDataStore(
         maintenanceMessage: String?,
         activeFileId: String?,
         hostPort: Long?,
-        autoInstalled: Boolean?
+        autoInstalled: Boolean?,
+        credits: Long?
     ): Result<Unit> {
         val cur = _config.value
         val updated = cur.copy(
@@ -182,6 +208,7 @@ class GuestHostDataStore(
             activeFileId = activeFileId?.take(128) ?: cur.activeFileId,
             hostPort = hostPort?.takeIf { it in 1024L..65535L } ?: cur.hostPort,
             autoInstalled = autoInstalled ?: cur.autoInstalled,
+            credits = credits?.coerceIn(0L, 100000L) ?: cur.credits,
             updatedAt = Timestamp.now()
         )
         saveConfig(updated)
@@ -227,15 +254,83 @@ class GuestHostDataStore(
         _files.value = updatedList
 
         if (wasActive) {
+            val nextFile = updatedList.firstOrNull()
             val updatedCfg = _config.value.copy(
-                activeFileId = "",
-                hostRunning = false,
+                activeFileId = nextFile?.id ?: "",
+                hostRunning = if (nextFile == null) false else _config.value.hostRunning,
                 updatedAt = Timestamp.now()
             )
             saveConfig(updatedCfg)
             _config.value = updatedCfg
         }
         return Result.success(Unit)
+    }
+
+    override suspend fun createCoupon(code: String, creditsReward: Long, maxUses: Long): Result<CouponCode> {
+        val clean = code.trim().uppercase()
+        if (!clean.matches(COUPON_REGEX)) {
+            return Result.failure(IllegalArgumentException("Use uppercase letters, numbers, or '-' (3-40 chars)"))
+        }
+        if (_coupons.value.any { it.code == clean }) {
+            return Result.failure(IllegalStateException("Coupon '$clean' already exists"))
+        }
+        val reward = creditsReward.coerceIn(1L, 100000L)
+        val limit = maxUses.coerceIn(1L, 10000L)
+        val created = CouponCode(
+            id = clean,
+            code = clean,
+            createdBy = GUEST_UID,
+            creditsReward = reward,
+            maxUses = limit,
+            usedCount = 0L,
+            createdAt = Timestamp.now()
+        )
+        val updated = listOf(created) + _coupons.value
+        saveCoupons(updated)
+        _coupons.value = updated
+        return Result.success(created)
+    }
+
+    override suspend fun deleteCoupon(code: String): Result<Unit> {
+        val clean = code.trim().uppercase()
+        val updated = _coupons.value.filterNot { it.code == clean }
+        saveCoupons(updated)
+        _coupons.value = updated
+        return Result.success(Unit)
+    }
+
+    override suspend fun redeemCoupon(rawCode: String): Result<Long> {
+        val clean = rawCode.trim().uppercase()
+        if (!clean.matches(COUPON_REGEX)) {
+            return Result.failure(IllegalArgumentException("Invalid coupon format"))
+        }
+        val target = _coupons.value.firstOrNull { it.code == clean }
+            ?: return Result.failure(IllegalArgumentException("Coupon '$clean' not found"))
+
+        val redeemedSet = prefs.getStringSet("redeemed_coupons", emptySet())?.toMutableSet() ?: mutableSetOf()
+        if (clean in redeemedSet) {
+            return Result.failure(IllegalStateException("You already redeemed '$clean'"))
+        }
+        if (target.usedCount >= target.maxUses) {
+            return Result.failure(IllegalStateException("Coupon limit (${target.maxUses}) reached"))
+        }
+
+        val updatedCoupons = _coupons.value.map {
+            if (it.code == clean) it.copy(usedCount = it.usedCount + 1L) else it
+        }
+        saveCoupons(updatedCoupons)
+        _coupons.value = updatedCoupons
+
+        redeemedSet.add(clean)
+        prefs.edit().putStringSet("redeemed_coupons", redeemedSet).apply()
+
+        val cur = _config.value
+        val newCredits = (cur.credits + target.creditsReward).coerceAtMost(100000L)
+        val updatedCfg = cur.copy(credits = newCredits, updatedAt = Timestamp.now())
+        saveConfig(updatedCfg)
+        _config.value = updatedCfg
+
+        return Result.success(target.creditsReward)
     }
 
     override suspend fun appendLog(level: LogLevel, source: LogSource, message: String): Result<Unit> =
@@ -257,7 +352,8 @@ class GuestHostDataStore(
             ) ?: "System under scheduled maintenance by SR",
             activeFileId = prefs.getString("activeFileId", "") ?: "",
             hostPort = prefs.getLong("hostPort", 8090L),
-            autoInstalled = prefs.getBoolean("autoInstalled", false)
+            autoInstalled = prefs.getBoolean("autoInstalled", false),
+            credits = prefs.getLong("credits", 1L)
         )
     }
 
@@ -273,6 +369,7 @@ class GuestHostDataStore(
             .putString("activeFileId", cfg.activeFileId)
             .putLong("hostPort", cfg.hostPort)
             .putBoolean("autoInstalled", cfg.autoInstalled)
+            .putLong("credits", cfg.credits)
             .apply()
     }
 
@@ -321,7 +418,48 @@ class GuestHostDataStore(
         prefs.edit().putString("hosted_files_json", arr.toString()).apply()
     }
 
+    private fun loadCoupons(): List<CouponCode> {
+        val raw = prefs.getString("coupons_json", null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    add(
+                        CouponCode(
+                            id = obj.getString("code"),
+                            code = obj.getString("code"),
+                            createdBy = obj.optString("createdBy", GUEST_UID),
+                            creditsReward = obj.optLong("creditsReward", 1L),
+                            maxUses = obj.optLong("maxUses", 1L),
+                            usedCount = obj.optLong("usedCount", 0L)
+                        )
+                    )
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun saveCoupons(coupons: List<CouponCode>) {
+        val arr = JSONArray()
+        for (c in coupons) {
+            arr.put(
+                JSONObject().apply {
+                    put("code", c.code)
+                    put("createdBy", c.createdBy)
+                    put("creditsReward", c.creditsReward)
+                    put("maxUses", c.maxUses)
+                    put("usedCount", c.usedCount)
+                }
+            )
+        }
+        prefs.edit().putString("coupons_json", arr.toString()).apply()
+    }
+
     companion object {
         const val GUEST_UID = "guest_sr"
+        private val COUPON_REGEX = Regex("^[A-Z0-9\\-]{3,40}$")
     }
 }

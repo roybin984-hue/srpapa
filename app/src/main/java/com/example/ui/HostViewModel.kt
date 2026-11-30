@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.model.BootstrapPackage
 import com.example.data.model.ConsoleLine
+import com.example.data.model.CouponCode
 import com.example.data.model.HostConfig
 import com.example.data.model.HostedFile
 import com.example.data.model.LogLevel
@@ -33,6 +34,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -47,6 +49,7 @@ class HostViewModel(
 ) : ViewModel() {
 
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
+    private val secureRandom = SecureRandom()
 
     val isCloudSynced: Boolean = !dataStore.isGuestMode
 
@@ -82,6 +85,12 @@ class HostViewModel(
 
     private val _selectedRouteLabel = MutableStateFlow("India (IN-MUM)")
     val selectedRouteLabel: StateFlow<String> = _selectedRouteLabel.asStateFlow()
+
+    private val _showAdminPanel = MutableStateFlow(false)
+    val showAdminPanel: StateFlow<Boolean> = _showAdminPanel.asStateFlow()
+
+    private val _showRedeemDialog = MutableStateFlow(false)
+    val showRedeemDialog: StateFlow<Boolean> = _showRedeemDialog.asStateFlow()
 
     private val localServer = LocalHostServer(
         scope = viewModelScope,
@@ -129,6 +138,23 @@ class HostViewModel(
             initialValue = UiState.Loading
         )
 
+    val couponsState: StateFlow<UiState<List<CouponCode>>> = dataStore.observeCoupons()
+        .map<List<CouponCode>, UiState<List<CouponCode>>> { list ->
+            UiState.Success(list.sortedByDescending { it.createdAt?.seconds ?: 0L })
+        }
+        .catch { error ->
+            val firestoreError = generateSequence(error) { it.cause }
+                .filterIsInstance<FirebaseFirestoreException>()
+                .firstOrNull()
+            if (firestoreError == null && error is CancellationException) throw error
+            emit(UiState.Success(emptyList()))
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000L),
+            initialValue = UiState.Success(emptyList())
+        )
+
     private var syncRuntimeJob: Job? = null
     private var watchdogJob: Job? = null
     private var lastMountedSignature: String? = null
@@ -137,6 +163,9 @@ class HostViewModel(
 
     @Volatile
     private var userStoppedManually: Boolean = false
+
+    @Volatile
+    private var runCreditCharged: Boolean = false
 
     init {
         appendBanner()
@@ -147,12 +176,12 @@ class HostViewModel(
 
     private fun appendBanner() {
         appendLocalConsole(LogLevel.SUCCESS, LogSource.TERM, "Terminal Ready - Tap START.")
-        appendLocalConsole(LogLevel.INFO, LogSource.TERM, "Operator: SR (Locked) | AI 24/7 Auto-Guard Armed")
+        appendLocalConsole(LogLevel.INFO, LogSource.TERM, "Operator: SR (Locked) | Python 3.8–3.13 + AI 24/7 Guard")
         appendLocalConsole(
             LogLevel.INFO,
             LogSource.CLOUD,
             if (isCloudSynced) {
-                "Firebase Online Sync: CONNECTED (Admin add/update/delete active)"
+                "Firebase Online Sync: CONNECTED (Credits & Payloads live)"
             } else {
                 "Private AES-256-GCM Sandbox — zero files in device storage."
             }
@@ -187,6 +216,7 @@ class HostViewModel(
     /**
      * AI Auto-Recovery Supervisor: automatically restarts and re-mounts the host daemon
      * if it ever stops unexpectedly — ONLY stops permanently when user explicitly taps STOP or LOCK.
+     * Automatic watchdog recoveries never consume additional user credits.
      */
     private fun startAutoRecoveryWatchdog() {
         watchdogJob?.cancel()
@@ -239,6 +269,7 @@ class HostViewModel(
                 if (activeFile == null && hadMountedPayload) {
                     hadMountedPayload = false
                     lastNotifiedFileId = null
+                    runCreditCharged = false
                     _pendingRunnerPlan.value = null
                     localServer.stop()
                     localServer.wipeMountedPayload()
@@ -338,9 +369,40 @@ class HostViewModel(
         val plan = TermuxScriptRunner.analyzeFileForRunner(file.fileName, bytes)
         vault.wipeSensitiveMemory(bytes)
         _pendingRunnerPlan.value = plan
-        TermuxScriptRunner.runPreMenuPhase(plan) { level, source, msg ->
+        TermuxScriptRunner.runPreMenuPhase(
+            plan = plan,
+            onAutoInstallModule = { mod -> bootstrapper.installExtraModule(mod) }
+        ) { level, source, msg ->
             appendLocalConsole(level, source, msg)
         }
+    }
+
+    private suspend fun ensureAndDeductRunCredit(): Boolean {
+        if (runCreditCharged) return true
+        val cfg = currentConfig()
+        if (cfg.credits <= 0L) {
+            appendLocalConsole(
+                LogLevel.WARN,
+                LogSource.TERM,
+                "0 Credits remaining (1 Credit = 1 Run). Redeem a coupon code to continue."
+            )
+            _actionBanner.value = "0 credits left. Redeem a coupon code."
+            _showRedeemDialog.value = true
+            return false
+        }
+        val remaining = (cfg.credits - 1L).coerceAtLeast(0L)
+        val res = dataStore.updateConfigFields(credits = remaining)
+        if (res.isFailure) {
+            _actionBanner.value = res.exceptionOrNull()?.localizedMessage ?: "Failed to reserve run credit"
+            return false
+        }
+        runCreditCharged = true
+        appendLocalConsole(
+            LogLevel.INFO,
+            LogSource.TERM,
+            "Credit used (-1 CR). Remaining balance: $remaining CR."
+        )
+        return true
     }
 
     fun runAutoBootstrap(forceReinstall: Boolean = false) {
@@ -353,7 +415,7 @@ class HostViewModel(
             _packages.value = result
             _bootstrapping.value = false
             dataStore.updateConfigFields(autoInstalled = true)
-            dataStore.appendLog(LogLevel.SUCCESS, LogSource.PKG, "Sandbox modules verified for SR")
+            dataStore.appendLog(LogLevel.SUCCESS, LogSource.PKG, "Python 3.8-3.13 & sandbox modules verified for SR")
         }
     }
 
@@ -361,6 +423,16 @@ class HostViewModel(
         val cfg = currentConfig()
         if (cfg.vaultLocked) {
             _actionBanner.value = "Vault is locked. Unlock first."
+            return
+        }
+        if (cfg.credits <= 0L && !runCreditCharged) {
+            appendLocalConsole(
+                LogLevel.WARN,
+                LogSource.TERM,
+                "0 Credits left (1 Credit = 1 Run). Please redeem a coupon code."
+            )
+            _actionBanner.value = "0 credits left. Redeem a coupon code."
+            _showRedeemDialog.value = true
             return
         }
         val target = currentFiles().firstOrNull { it.id == cfg.activeFileId }
@@ -371,9 +443,9 @@ class HostViewModel(
             appendLocalConsole(
                 LogLevel.WARN,
                 LogSource.CLOUD,
-                "Waiting for Admin Panel to push a file via Firebase online sync..."
+                "No payload active. Waiting for online sync..."
             )
-            _actionBanner.value = "Waiting for online Firebase payload."
+            _actionBanner.value = "Waiting for online payload."
             return
         }
 
@@ -398,11 +470,13 @@ class HostViewModel(
                 return
             }
 
-        _pendingRunnerPlan.value = null
-        _selectedRouteLabel.value = chosen.label
         userStoppedManually = false
 
         viewModelScope.launch {
+            if (!ensureAndDeductRunCredit()) return@launch
+
+            _pendingRunnerPlan.value = null
+            _selectedRouteLabel.value = chosen.label
             TermuxScriptRunner.completeWithChoice(plan, chosen) { level, source, msg ->
                 appendLocalConsole(level, source, msg)
             }
@@ -434,6 +508,9 @@ class HostViewModel(
         }
         userStoppedManually = false
         viewModelScope.launch {
+            if (!cfg.hostRunning && !ensureAndDeductRunCredit()) {
+                return@launch
+            }
             if (!_packages.value.all { it.installed }) {
                 runAutoBootstrap(forceReinstall = false)
             }
@@ -459,6 +536,7 @@ class HostViewModel(
 
     fun stopHost() {
         userStoppedManually = true
+        runCreditCharged = false
         viewModelScope.launch {
             _pendingRunnerPlan.value = null
             localServer.stop()
@@ -482,6 +560,9 @@ class HostViewModel(
         }
         userStoppedManually = false
         viewModelScope.launch {
+            if (!cfg.hostRunning && !ensureAndDeductRunCredit()) {
+                return@launch
+            }
             appendLocalConsole(LogLevel.INFO, LogSource.HOST, "Restarting SR TermHost 24/7 daemon...")
             localServer.stop()
             localServer.wipeMountedPayload()
@@ -514,6 +595,7 @@ class HostViewModel(
 
     fun lockVault() {
         userStoppedManually = true
+        runCreditCharged = false
         viewModelScope.launch {
             _pendingRunnerPlan.value = null
             localServer.vaultLocked = true
@@ -540,10 +622,15 @@ class HostViewModel(
             _actionBanner.value = "Incorrect vault PIN."
             return false
         }
-        if (autoResumeHost) {
-            userStoppedManually = false
-        }
         viewModelScope.launch {
+            if (autoResumeHost && !ensureAndDeductRunCredit()) {
+                localServer.vaultLocked = false
+                dataStore.updateConfigFields(vaultLocked = false, hostRunning = false)
+                return@launch
+            }
+            if (autoResumeHost) {
+                userStoppedManually = false
+            }
             localServer.vaultLocked = false
             val res = dataStore.updateConfigFields(
                 vaultLocked = false,
@@ -631,9 +718,165 @@ class HostViewModel(
         }
     }
 
+    // --- Hidden Admin Panel & Coupon/Credit Operations ---
+
+    fun dismissAdminPanel() {
+        _showAdminPanel.value = false
+    }
+
+    fun openRedeemDialog() {
+        _showRedeemDialog.value = true
+    }
+
+    fun dismissRedeemDialog() {
+        _showRedeemDialog.value = false
+    }
+
+    fun uploadHostedFile(fileName: String, mimeType: String, plainBytes: ByteArray) {
+        val cleanName = fileName.trim().ifEmpty { "payload.py" }.take(128)
+        if (plainBytes.size > 700_000) {
+            vault.wipeSensitiveMemory(plainBytes)
+            _actionBanner.value = "File exceeds 700 KB encrypted limit."
+            return
+        }
+        val plainSizeBytes = plainBytes.size.toLong()
+        viewModelScope.launch {
+            val fileId = "sr_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+            val envelope = try {
+                withContext(Dispatchers.Default) {
+                    vault.sealAndEncrypt(currentUserId, fileId, plainBytes)
+                }
+            } finally {
+                vault.wipeSensitiveMemory(plainBytes)
+            }
+            val existingIds = currentFiles().map { it.id }
+            val res = dataStore.uploadAndActivateFile(
+                fileId = fileId,
+                fileName = cleanName,
+                mimeType = mimeType,
+                sizeBytes = plainSizeBytes,
+                envelope = envelope,
+                existingFileIdsToDeactivate = existingIds
+            )
+            if (res.isSuccess) {
+                runCreditCharged = false
+                lastNotifiedFileId = null
+                appendLocalConsole(LogLevel.SUCCESS, LogSource.VAULT, "Uploaded & sealed '$cleanName' ($plainSizeBytes B).")
+                _actionBanner.value = "Uploaded '$cleanName' to private vault."
+            } else {
+                _actionBanner.value = res.exceptionOrNull()?.localizedMessage ?: "Upload failed"
+            }
+        }
+    }
+
+    fun activateExistingFile(file: HostedFile) {
+        viewModelScope.launch {
+            val res = dataStore.updateConfigFields(activeFileId = file.id)
+            if (res.isSuccess) {
+                runCreditCharged = false
+                lastNotifiedFileId = null
+                appendLocalConsole(LogLevel.SUCCESS, LogSource.VAULT, "Activated '${file.fileName}'.")
+                _actionBanner.value = "Active file set to '${file.fileName}'."
+            }
+        }
+    }
+
+    fun deleteHostedFile(file: HostedFile) {
+        val cfg = currentConfig()
+        val wasActive = file.id == cfg.activeFileId || file.active
+        viewModelScope.launch {
+            val res = dataStore.deleteHostedFile(file.id, wasActive)
+            if (res.isSuccess) {
+                if (wasActive) runCreditCharged = false
+                appendLocalConsole(LogLevel.WARN, LogSource.VAULT, "Deleted payload '${file.fileName}'.")
+                _actionBanner.value = "Deleted '${file.fileName}'."
+            }
+        }
+    }
+
+    fun generateCoupon(customCodeOrBlank: String, creditsReward: Long, maxUses: Long) {
+        val code = if (customCodeOrBlank.isBlank()) {
+            buildRandomSrGamerCode()
+        } else {
+            customCodeOrBlank.trim().uppercase()
+        }
+        viewModelScope.launch {
+            val res = dataStore.createCoupon(code, creditsReward, maxUses)
+            res.onSuccess { created ->
+                appendLocalConsole(
+                    LogLevel.SUCCESS,
+                    LogSource.CLOUD,
+                    "Coupon '${created.code}' active (+${created.creditsReward} CR, max ${created.maxUses} users)."
+                )
+                _actionBanner.value = "Coupon created: ${created.code}"
+            }.onFailure { err ->
+                _actionBanner.value = err.localizedMessage ?: "Failed to create coupon"
+            }
+        }
+    }
+
+    fun deleteCoupon(code: String) {
+        viewModelScope.launch {
+            val res = dataStore.deleteCoupon(code)
+            if (res.isSuccess) {
+                _actionBanner.value = "Coupon '$code' removed."
+            }
+        }
+    }
+
+    fun adjustCredits(newCredits: Long) {
+        val clamped = newCredits.coerceIn(0L, 100000L)
+        viewModelScope.launch {
+            val res = dataStore.updateConfigFields(credits = clamped)
+            if (res.isSuccess) {
+                appendLocalConsole(LogLevel.INFO, LogSource.TERM, "Credit balance updated -> $clamped CR.")
+                _actionBanner.value = "Credits updated to $clamped CR."
+            }
+        }
+    }
+
+    fun redeemCoupon(rawCode: String) {
+        val clean = rawCode.trim().uppercase()
+        if (clean.isEmpty()) return
+        viewModelScope.launch {
+            val res = dataStore.redeemCoupon(clean)
+            res.onSuccess { added ->
+                val updatedTotal = currentConfig().credits
+                appendLocalConsole(
+                    LogLevel.SUCCESS,
+                    LogSource.CLOUD,
+                    "Coupon '$clean' redeemed! +$added CR added (Total: $updatedTotal CR)."
+                )
+                _actionBanner.value = "+$added Credits redeemed!"
+            }.onFailure { err ->
+                val msg = err.localizedMessage ?: "Invalid or exhausted coupon"
+                appendLocalConsole(LogLevel.ERROR, LogSource.CLOUD, "Redeem failed: $msg")
+                _actionBanner.value = msg
+            }
+        }
+    }
+
+    private fun buildRandomSrGamerCode(): String {
+        val chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+        val suffix = buildString(6) {
+            repeat(6) {
+                append(chars[secureRandom.nextInt(chars.length)])
+            }
+        }
+        return "SR-GAMER-$suffix"
+    }
+
     fun executeTerminalCommand(rawCommand: String) {
         val cmd = rawCommand.trim()
         if (cmd.isEmpty()) return
+
+        // Secret admin panel trigger: completely hidden from regular UI & command echo
+        if (cmd == SECRET_ADMIN_CODE) {
+            _showAdminPanel.value = true
+            appendLocalConsole(LogLevel.SEC, LogSource.TERM, "[SEC] Elevated session authorized.")
+            return
+        }
+
         val cfg = currentConfig()
 
         val pending = _pendingRunnerPlan.value
@@ -651,11 +894,56 @@ class HostViewModel(
                 appendLocalConsole(
                     LogLevel.INFO,
                     LogSource.TERM,
-                    "Commands: run | whoami | status | ls | env | pkg update | start | stop | restart | lock | unlock | maintenance on | maintenance off | probe | clear"
+                    "Commands: run | whoami | status | ls | env | credits | redeem <CODE> | python --version | pip list | pip install <pkg> | pkg update | start | stop | restart | lock | unlock | maintenance on | maintenance off | probe | clear"
                 )
             }
             lower == "whoami" -> {
                 appendLocalConsole(LogLevel.SUCCESS, LogSource.TERM, "SR (Locked Auto-Identity)")
+            }
+            lower == "credits" -> {
+                appendLocalConsole(
+                    LogLevel.INFO,
+                    LogSource.TERM,
+                    "Balance: ${cfg.credits} CR (1 Credit = 1 Run). Type 'redeem <CODE>' or tap CR pill."
+                )
+            }
+            lower.startsWith("redeem") -> {
+                val code = cmd.substringAfter("redeem", "").trim()
+                if (code.isEmpty()) {
+                    openRedeemDialog()
+                } else {
+                    redeemCoupon(code)
+                }
+            }
+            lower == "python" || lower == "python --version" || lower == "python3 --version" || lower == "python versions" -> {
+                appendLocalConsole(
+                    LogLevel.SUCCESS,
+                    LogSource.PKG,
+                    "Python Runtimes Ready: ${bootstrapper.listInstalledPythonVersions().joinToString(", ")}"
+                )
+            }
+            lower.matches(PYTHON_VERSION_CMD_REGEX) -> {
+                val minor = PYTHON_VERSION_CMD_REGEX.find(lower)?.groupValues?.getOrNull(1) ?: "12"
+                val exact = bootstrapper.listInstalledPythonVersions().firstOrNull { it.startsWith("3.$minor") } ?: "3.12.7"
+                appendLocalConsole(LogLevel.SUCCESS, LogSource.PKG, "Python $exact (SR Private Sandbox)")
+            }
+            lower == "pip list" || lower == "pip freeze" -> {
+                appendLocalConsole(
+                    LogLevel.INFO,
+                    LogSource.PKG,
+                    "Pip wheels: ${bootstrapper.listInstalledPipPackages().joinToString(", ")}"
+                )
+            }
+            lower.startsWith("pip install ") || lower.startsWith("pkg install ") -> {
+                val rawPkg = cmd.substringAfter("install", "").trim()
+                if (rawPkg.isEmpty()) {
+                    appendLocalConsole(LogLevel.WARN, LogSource.PKG, "Usage: pip install <package>")
+                } else {
+                    rawPkg.split(" ").filter { it.isNotBlank() && !it.startsWith("-") }.forEach { pkg ->
+                        val installed = bootstrapper.installExtraModule(pkg)
+                        appendLocalConsole(LogLevel.SUCCESS, LogSource.PKG, "Installed '$installed' in SR sandbox.")
+                    }
+                }
             }
             lower == "run" -> {
                 runActiveFile()
@@ -665,16 +953,16 @@ class HostViewModel(
                 appendBanner()
             }
             lower == "env" -> {
-                appendLocalConsole(LogLevel.INFO, LogSource.TERM, "USER=SR (LOCKED) | NODE=${cfg.nodeName} | 24x7=${_keepAlive24x7.value}")
+                appendLocalConsole(LogLevel.INFO, LogSource.TERM, "USER=SR (LOCKED) | NODE=${cfg.nodeName} | CREDITS=${cfg.credits}")
+                appendLocalConsole(LogLevel.INFO, LogSource.TERM, "PYTHON=${bootstrapper.listInstalledPythonVersions().joinToString(",")} | 24x7=${_keepAlive24x7.value}")
                 appendLocalConsole(LogLevel.INFO, LogSource.TERM, "ROUTE=${_selectedRouteLabel.value} | CLOUD_SYNC=$isCloudSynced")
-                appendLocalConsole(LogLevel.INFO, LogSource.TERM, "VAULT_DIR=${vault.getPrivateVaultPathDisplay()}")
             }
             lower == "ls" -> {
                 val active = currentFiles().firstOrNull { it.id == cfg.activeFileId }
                     ?: currentFiles().firstOrNull { it.active }
                     ?: currentFiles().firstOrNull()
                 if (active == null) {
-                    appendLocalConsole(LogLevel.WARN, LogSource.CLOUD, "(waiting for Firebase Admin online payload)")
+                    appendLocalConsole(LogLevel.WARN, LogSource.CLOUD, "(no active payload)")
                 } else {
                     appendLocalConsole(
                         LogLevel.SUCCESS,
@@ -688,7 +976,7 @@ class HostViewModel(
                 appendLocalConsole(
                     LogLevel.INFO,
                     LogSource.HOST,
-                    "AI_GUARD=${!userStoppedManually} running=${_serverActive.value} ($portText) route=${_selectedRouteLabel.value} locked=${cfg.vaultLocked} maint=${cfg.maintenanceMode}"
+                    "CR=${cfg.credits} AI_GUARD=${!userStoppedManually} running=${_serverActive.value} ($portText) route=${_selectedRouteLabel.value} locked=${cfg.vaultLocked} maint=${cfg.maintenanceMode}"
                 )
             }
             lower == "pkg update" || lower == "pkg upgrade" || lower == "auto-setup" -> {
@@ -761,6 +1049,8 @@ class HostViewModel(
 
     companion object {
         const val LOCKED_OPERATOR = "SR"
+        private const val SECRET_ADMIN_CODE = "1298"
+        private val PYTHON_VERSION_CMD_REGEX = Regex("""^python3\.(8|9|10|11|12|13)(?:\s+--version)?$""")
         private const val DEFAULT_RUNTIME_FILE_NAME = "sr_node_entry.sh"
         private val DEFAULT_RUNTIME_SCRIPT = """
             #!/data/data/com.termux/files/usr/bin/bash

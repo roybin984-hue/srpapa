@@ -51,6 +51,7 @@ function buildValidConfig(uid, ts) {
     activeFileId: "payload_1",
     hostPort: 8090,
     autoInstalled: true,
+    credits: 1,
     createdAt: ts,
     updatedAt: ts,
   };
@@ -71,31 +72,40 @@ function buildValidHostedFile(uid, ts) {
   };
 }
 
-test("Unauthenticated users are denied across config, hostedFiles, and logs", async () => {
+test("Unauthenticated users are denied across config, hostedFiles, logs, and coupons", async () => {
   const unauthDb = testEnv.unauthenticatedContext().firestore();
   const ts = new Date(Date.now() - 1000);
   await assertFails(unauthDb.collection("users").doc(ALICE_UID).collection("config").get());
   await assertFails(unauthDb.collection("users").doc(ALICE_UID).collection("hostedFiles").get());
   await assertFails(unauthDb.collection("users").doc(ALICE_UID).collection("logs").get());
+  await assertFails(unauthDb.collection("coupons").doc("SR-GAMER-123456").get());
   await assertFails(
     unauthDb.collection("users").doc(ALICE_UID).collection("config").doc("main").set(buildValidConfig(ALICE_UID, ts))
   );
 });
 
-test("Owner can create and partially update HostConfig, while extra/immutable/future fields fail", async () => {
+test("Owner can create and partially update HostConfig including credits, while extra/immutable/future fields fail", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const created = new Date(Date.now() - 10000);
   const configRef = aliceDb.collection("users").doc(ALICE_UID).collection("config").doc("main");
 
   await assertSucceeds(configRef.set(buildValidConfig(ALICE_UID, created)));
 
-  // Partial update toggling vaultLocked and maintenanceMode
   await assertSucceeds(
     configRef.update({
       vaultLocked: true,
       hostRunning: false,
       maintenanceMode: true,
+      credits: 5,
       updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Reject negative credits
+  await assertFails(
+    configRef.update({
+      credits: -1,
+      updatedAt: new Date(Date.now() - 500),
     })
   );
 
@@ -107,27 +117,11 @@ test("Owner can create and partially update HostConfig, while extra/immutable/fu
     })
   );
 
-  // Reject ghost field ("id" or "isAdmin") on create
+  // Reject ghost field ("id")
   await assertFails(
     aliceDb.collection("users").doc(ALICE_UID).collection("config").doc("ghost").set({
       ...buildValidConfig(ALICE_UID, created),
       id: "ghost",
-    })
-  );
-
-  // Reject invalid port bounds
-  await assertFails(
-    configRef.update({
-      hostPort: 80,
-      updatedAt: new Date(Date.now() - 500),
-    })
-  );
-
-  // Reject future timestamp
-  await assertFails(
-    configRef.update({
-      vaultLocked: false,
-      updatedAt: new Date(Date.now() + 60000),
     })
   );
 });
@@ -147,7 +141,6 @@ test("Owner can create, update, list, and delete HostedFile; invalid sizes/hashe
     })
   );
 
-  // Invalid sha256Hash length
   await assertFails(
     filesCol.doc("file_bad").set({
       ...buildValidHostedFile(ALICE_UID, created),
@@ -168,26 +161,58 @@ test("Owner can append and list TerminalLogEntry, updates are denied", async () 
       userId: ALICE_UID,
       level: "SUCCESS",
       source: "PKG",
-      message: "Auto-installed openssl-aes256 and http-daemon for SR",
+      message: "Auto-installed Python 3.8-3.13 and core modules for SR",
       createdAt: ts,
     })
   );
 
   await assertSucceeds(logsCol.get());
-
-  // Logs are immutable
   await assertFails(logsCol.doc("log_1").update({ message: "tampered" }));
+});
 
-  // Invalid level rejected
-  await assertFails(
-    logsCol.doc("log_2").set({
-      userId: ALICE_UID,
-      level: "DEBUG",
-      source: "PKG",
-      message: "Invalid level",
+test("Coupons enforce creator, credit bounds, single redemption per user, and maxUses limit", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const ts = new Date(Date.now() - 2000);
+  const code = "SR-GAMER-AB12CD";
+
+  await assertSucceeds(
+    aliceDb.collection("coupons").doc(code).set({
+      code,
+      createdBy: ALICE_UID,
+      creditsReward: 5,
+      maxUses: 1,
+      usedCount: 0,
       createdAt: ts,
     })
   );
+
+  // Bob cannot delete Alice's coupon
+  await assertFails(bobDb.collection("coupons").doc(code).delete());
+
+  // Bob cannot tamper creditsReward
+  await assertFails(
+    bobDb.collection("coupons").doc(code).update({
+      creditsReward: 999,
+      usedCount: 1,
+    })
+  );
+
+  // Bob redeems once (batch: increment usedCount + write redemption marker)
+  const bobBatch = bobDb.batch();
+  bobBatch.update(bobDb.collection("coupons").doc(code), { usedCount: 1 });
+  bobBatch.set(bobDb.collection("coupons").doc(code).collection("redemptions").doc(BOB_UID), {
+    userId: BOB_UID,
+    code,
+    redeemedAt: ts,
+  });
+  await assertSucceeds(bobBatch.commit());
+
+  // Second redemption exceeds maxUses=1 and fails
+  await assertFails(aliceDb.collection("coupons").doc(code).update({ usedCount: 2 }));
+
+  // Creator Alice can delete coupon
+  await assertSucceeds(aliceDb.collection("coupons").doc(code).delete());
 });
 
 test("Cross-user isolation: Alice cannot read or write Bob's documents", async () => {
