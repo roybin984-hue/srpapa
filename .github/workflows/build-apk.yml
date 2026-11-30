@@ -2,6 +2,9 @@ name: Build Android APK
 
 on: [push, pull_request, workflow_dispatch]
 
+permissions:
+  contents: write
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
@@ -106,3 +109,29 @@ jobs:
           name: SR-TermHost-Release-APK
           path: app/build/outputs/apk/release/*.apk
           if-no-files-found: ignore
+
+      - name: Publish Direct APK to GitHub Releases
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p release_apks
+          DEBUG_APK="$(find app/build/outputs/apk/debug -name '*.apk' | head -n 1)"
+          if [ -n "${DEBUG_APK}" ]; then
+            cp "${DEBUG_APK}" "release_apks/SR-TermHost-Android7-17.apk"
+          fi
+          RELEASE_APK="$(find app/build/outputs/apk/release -name '*.apk' 2>/dev/null | head -n 1 || true)"
+          if [ -n "${RELEASE_APK}" ]; then
+            cp "${RELEASE_APK}" "release_apks/SR-TermHost-Release.apk"
+          fi
+          TAG="latest"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release_apks/*.apk --clobber || echo "::warning::Could not update GitHub Release; check Repo Settings -> Actions -> Workflow permissions."
+          else
+            gh release create "${TAG}" release_apks/*.apk \
+              --title "SR TermHost APK (Android 7 - 17)" \
+              --notes "Direct installable APK (Android 7 - Android 17). Download the .apk file below and tap to install." || echo "::warning::Could not create GitHub Release; check Repo Settings -> Actions -> Workflow permissions."
+          fi
+          echo "### APK Ready to Install" >> "${GITHUB_STEP_SUMMARY}"
+          echo "1. Open your GitHub repository **Releases** section (**latest**) and tap **SR-TermHost-Android7-17.apk** directly on Android." >> "${GITHUB_STEP_SUMMARY}"
+          echo "2. Or scroll down on this workflow run page to **Artifacts -> SR-TermHost-Debug-APK** (download & unzip)." >> "${GITHUB_STEP_SUMMARY}"
