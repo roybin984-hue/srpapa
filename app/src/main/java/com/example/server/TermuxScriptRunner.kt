@@ -22,6 +22,7 @@ data class ParsedRunnerPlan(
     val promptTitle: String,
     val menuOptions: List<TermuxMenuOption>,
     val detectedNamePrompts: List<String>,
+    val detectedPrompts: List<String> = emptyList(),
     val scriptLines: List<String>
 )
 
@@ -30,6 +31,9 @@ object TermuxScriptRunner {
     private val OPTION_REGEX = Regex("""^\s*(?:\[(\d+)\]|(\d+)[.)])\s+(.+)$""")
     private val NAME_PROMPT_REGEX = Regex(
         """(?i)(enter\s+.*name|your\s+name|username|user_name|full\s*name|operator|naam|apna\s+naam|author|owner|player\s*name|client\s*name|name\s*[:?>]|read\s+(?:-p\s+)?["']?.*name|input\(.*name|sr\s*river)"""
+    )
+    private val GENERIC_PROMPT_REGEX = Regex(
+        """(?i)(input\s*\(|raw_input\s*\(|read\s+-p|prompt\s*=|enter\s+[a-z0-9_ ]{2,30}[:?>])"""
     )
     private val PY_IMPORT_REGEX = Regex("""^\s*(?:import|from)\s+([a-zA-Z0-9_]+)""")
     private val REQ_PKG_REGEX = Regex("""^\s*([a-zA-Z0-9_.\-]+)""")
@@ -147,6 +151,7 @@ object TermuxScriptRunner {
 
         val parsedOptions = mutableListOf<TermuxMenuOption>()
         val namePrompts = mutableListOf<String>()
+        val allPrompts = mutableListOf<String>()
         val imports = extraModules.toMutableSet()
         val effectiveName = entryScriptName ?: displayFileName
         var detectedPython = effectiveName.endsWith(".py", ignoreCase = true) || isZipArchive
@@ -184,7 +189,12 @@ object TermuxScriptRunner {
                 }
             }
             if (NAME_PROMPT_REGEX.containsMatchIn(line)) {
-                namePrompts.add(line.trim().take(90))
+                val trimmed = line.trim().take(90)
+                namePrompts.add(trimmed)
+                if (trimmed !in allPrompts) allPrompts.add(trimmed)
+            } else if (GENERIC_PROMPT_REGEX.containsMatchIn(line)) {
+                val trimmed = line.trim().take(90)
+                if (trimmed !in allPrompts) allPrompts.add(trimmed)
             }
         }
 
@@ -213,83 +223,120 @@ object TermuxScriptRunner {
             promptTitle = promptTitle,
             menuOptions = finalOptions,
             detectedNamePrompts = finalNamePrompts,
+            detectedPrompts = allPrompts.take(12),
             scriptLines = lines
         )
     }
 
     suspend fun runAutoCycle(
         plan: ParsedRunnerPlan,
+        policy: com.example.data.model.AdminPayloadPolicy = com.example.data.model.AdminPayloadPolicy(),
         onAutoInstallModule: (String) -> Unit = {},
         onLog: suspend (LogLevel, LogSource, String) -> Unit
     ) {
+        val identityValue = policy.lockedIdentityValue.ifBlank { "SR" }
         val targetEntry = plan.entryScriptName ?: plan.fileName
-        val cmdPrefix = if (plan.runtimeTag.startsWith("Python")) "python3" else "./run_sandbox.sh"
+        val cmdPrefix = if (plan.runtimeTag.startsWith("Python")) "python3" else "bash"
         onLog(LogLevel.INFO, LogSource.TERM, "$ $cmdPrefix \"$targetEntry\" [${plan.runtimeTag}]")
-        delay(70)
+        delay(60)
 
         if (plan.isZipArchive) {
             onLog(
                 LogLevel.SEC,
                 LogSource.VAULT,
-                "ZIP Vault Sealed (${plan.zipEntryCount} entries) | Entry: $targetEntry [AES-256-GCM]"
+                "ZIP Workspace Active (${plan.zipEntryCount} entries) | Entry: $targetEntry [AES-256-GCM]"
             )
-            delay(70)
+            delay(60)
         } else {
             onLog(LogLevel.INFO, LogSource.PKG, "Verifying AES-256-GCM integrity for ${plan.fileName}...")
-            delay(70)
+            delay(60)
         }
 
         for (mod in plan.requiredModules) {
             onAutoInstallModule(mod)
             onLog(LogLevel.SUCCESS, LogSource.PKG, "Auto-installed/verified module '$mod' -> ok")
+            delay(40)
+        }
+
+        if (policy.lockIdentityPrompt) {
+            onLog(LogLevel.SEC, LogSource.TERM, "Auto-Detect Identity -> Locked '$identityValue' (Admin Lock)")
             delay(50)
         }
 
-        onLog(LogLevel.SEC, LogSource.TERM, "Auto-Detect Identity -> Locked 'SR' (SR river safe mode)")
-        delay(60)
-
         if (plan.menuOptions.isNotEmpty()) {
-            val autoOpt = plan.menuOptions.first()
-            onLog(LogLevel.INFO, LogSource.TERM, "Auto-Cycle -> [${autoOpt.number}] ${autoOpt.label}")
+            val lockedNum = policy.lockedMenuOption.trim()
+            val chosen = plan.menuOptions.firstOrNull { it.number == lockedNum } ?: plan.menuOptions.first()
+            val lockTag = if (lockedNum.isNotBlank()) "ADMIN-LOCK" else "Auto-Cycle"
+            onLog(LogLevel.INFO, LogSource.TERM, "$lockTag -> [${chosen.number}] ${chosen.label}")
+            delay(50)
         }
 
-        for (promptLine in plan.detectedNamePrompts.take(2)) {
-            if (!promptLine.startsWith("Auto-Identity")) {
+        val activeRules = policy.promptRules.filter { it.isLocked && it.promptPattern.isNotBlank() }
+        val handledPrompts = mutableSetOf<String>()
+
+        for (promptLine in plan.detectedPrompts.take(6)) {
+            handledPrompts.add(promptLine)
+            val matchedRule = activeRules.firstOrNull {
+                promptLine.contains(it.promptPattern, ignoreCase = true)
+            }
+            if (matchedRule != null) {
                 onLog(LogLevel.INFO, LogSource.TERM, "? $promptLine")
-                delay(60)
+                delay(50)
                 onLog(
                     LogLevel.SEC,
                     LogSource.TERM,
-                    "[AUTO-ENTER] Locked Identity = 'SR' -> Sent 'SR' + <ENTER>"
+                    "[ADMIN-LOCK] Rule '${matchedRule.promptPattern}' -> Auto-entered '${matchedRule.lockedValue}' + <ENTER>"
                 )
+            } else if (NAME_PROMPT_REGEX.containsMatchIn(promptLine)) {
+                onLog(LogLevel.INFO, LogSource.TERM, "? $promptLine")
+                delay(50)
+                onLog(
+                    LogLevel.SEC,
+                    LogSource.TERM,
+                    "[AUTO-ENTER] Locked Identity = '$identityValue' -> Sent '$identityValue' + <ENTER>"
+                )
+            }
+        }
+
+        if (handledPrompts.isEmpty()) {
+            for (promptLine in plan.detectedNamePrompts.take(2)) {
+                if (!promptLine.startsWith("Auto-Identity")) {
+                    onLog(LogLevel.INFO, LogSource.TERM, "? $promptLine")
+                    delay(50)
+                    onLog(
+                        LogLevel.SEC,
+                        LogSource.TERM,
+                        "[AUTO-ENTER] Locked Identity = '$identityValue' -> Sent '$identityValue' + <ENTER>"
+                    )
+                }
             }
         }
 
         val previewEchoes = plan.scriptLines
             .filter { it.startsWith("echo ") || it.startsWith("print(") }
-            .take(4)
+            .take(5)
         for (line in previewEchoes) {
             val cleaned = line
                 .removePrefix("echo ")
                 .removePrefix("print(")
                 .removeSuffix(")")
                 .trim('"', '\'', ' ')
-                .replace("\$NAME", "SR")
-                .replace("\$USER", "SR")
-                .replace("\$USERNAME", "SR")
-                .replace("\$OPERATOR", "SR")
-                .replace("{name}", "SR")
-                .replace("{NAME}", "SR")
+                .replace("\$NAME", identityValue)
+                .replace("\$USER", identityValue)
+                .replace("\$USERNAME", identityValue)
+                .replace("\$OPERATOR", identityValue)
+                .replace("{name}", identityValue)
+                .replace("{NAME}", identityValue)
             if (cleaned.isNotBlank()) {
                 onLog(LogLevel.INFO, LogSource.HOST, cleaned)
-                delay(50)
+                delay(45)
             }
         }
 
         onLog(
             LogLevel.SUCCESS,
             LogSource.HOST,
-            "Auto-Cycle LIVE: '${plan.fileName}' (${plan.runtimeTag}) as SR (AI 24/7 Guard ON)."
+            "Auto-Cycle LIVE: '${plan.fileName}' (${plan.runtimeTag}) as $identityValue (AI 24/7 Guard ON)."
         )
     }
 

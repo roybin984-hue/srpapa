@@ -237,6 +237,7 @@ fun HostAppShell(
     val filesState by viewModel.filesState.collectAsStateWithLifecycle()
     val adminPolicy by viewModel.adminPolicy.collectAsStateWithLifecycle()
     val sandboxInventory by viewModel.sandboxInventory.collectAsStateWithLifecycle()
+    val activeRunnerPlan by viewModel.activeRunnerPlan.collectAsStateWithLifecycle()
     val adminChatMessages by viewModel.adminChatMessages.collectAsStateWithLifecycle()
     val adminAiBusy by viewModel.adminAiBusy.collectAsStateWithLifecycle()
     val adminAiError by viewModel.adminAiError.collectAsStateWithLifecycle()
@@ -254,6 +255,7 @@ fun HostAppShell(
     val couponsState by viewModel.couponsState.collectAsStateWithLifecycle()
     val showAdminPanel by viewModel.showAdminPanel.collectAsStateWithLifecycle()
     val showRedeemDialog by viewModel.showRedeemDialog.collectAsStateWithLifecycle()
+    val redeemFeedback by viewModel.redeemFeedback.collectAsStateWithLifecycle()
 
     var showSettingsDialog by rememberSaveable { mutableStateOf(false) }
 
@@ -436,6 +438,7 @@ fun HostAppShell(
     if (showRedeemDialog && !config.maintenanceMode) {
         RedeemCouponDialog(
             currentCredits = config.credits,
+            feedback = redeemFeedback,
             onRedeem = viewModel::redeemCoupon,
             onDismiss = viewModel::dismissRedeemDialog
         )
@@ -447,6 +450,7 @@ fun HostAppShell(
             config = config,
             adminPolicy = adminPolicy,
             sandboxInventory = sandboxInventory,
+            activeRunnerPlan = activeRunnerPlan,
             adminChatMessages = adminChatMessages,
             adminAiBusy = adminAiBusy,
             adminAiError = adminAiError,
@@ -458,12 +462,18 @@ fun HostAppShell(
             onDeleteFile = viewModel::deleteHostedFile,
             onUpdatePolicy = viewModel::updateAdminPolicy,
             onReadSandboxFile = viewModel::readSandboxFilePreview,
+            onUpsertSandboxFile = viewModel::upsertSandboxFile,
+            onAdminTestRun = viewModel::adminTestRunPreview,
             onSendAiChat = viewModel::sendAdminAiChat,
             onAiAutoConfigure = viewModel::applyAiAutoConfig,
             onGenerateCoupon = viewModel::generateCoupon,
+            onAutoGenerateCoupons = viewModel::autoGenerateCoupons,
             onDeleteCoupon = viewModel::deleteCoupon,
             onAdjustCredits = viewModel::adjustCredits,
             onToggleMaintenance = viewModel::adminToggleMaintenanceMode,
+            onSaveNodeSettings = viewModel::updateOperatorAndNodeSettings,
+            onClearConsole = viewModel::clearConsoleLogs,
+            onProbeHost = viewModel::probeLiveHost,
             onLockVault = { viewModel.lockVault(fromAdmin = true) },
             onReinstallPackages = { viewModel.runAutoBootstrap(forceReinstall = true) },
             onDismiss = viewModel::dismissAdminPanel

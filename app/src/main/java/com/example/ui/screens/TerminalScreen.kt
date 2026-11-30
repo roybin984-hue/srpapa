@@ -365,18 +365,40 @@ fun TerminalScreen(
                         }
                     }
 
-                    // Live Console Output Stream
-                    LazyColumn(
-                        state = listState,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f)
-                            .testTag("terminal_log_list"),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        items(consoleLines, key = { it.id }) { line ->
-                            TerminalConsoleRow(line = line)
+                    // Live Console Output Stream (clean until START is pressed)
+                    if (consoleLines.isEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                                .padding(horizontal = 16.dp, vertical = 14.dp)
+                                .testTag("terminal_log_list"),
+                            contentAlignment = Alignment.TopStart
+                        ) {
+                            Text(
+                                text = if (config.maintenanceMode) {
+                                    "$ maintenance_lock — admin command only"
+                                } else {
+                                    "$ ready — tap START"
+                                },
+                                fontFamily = JetBrainsMonoFontFamily,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextMuted
+                            )
+                        }
+                    } else {
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                                .testTag("terminal_log_list"),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            items(consoleLines, key = { it.id }) { line ->
+                                TerminalConsoleRow(line = line)
+                            }
                         }
                     }
 

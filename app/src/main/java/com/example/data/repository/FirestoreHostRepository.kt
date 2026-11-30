@@ -17,6 +17,7 @@ import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
@@ -536,12 +537,13 @@ class FirestoreHostRepository(
                     "redeemedAt" to FieldValue.serverTimestamp()
                 )
             )
-            batch.update(
+            batch.set(
                 configRef,
                 mapOf(
                     "credits" to newCredits,
                     "updatedAt" to FieldValue.serverTimestamp()
-                )
+                ),
+                SetOptions.merge()
             )
             batch.commit().await()
             Result.success(coupon.creditsReward)

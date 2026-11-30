@@ -115,6 +115,14 @@ sealed interface UiState<out T> {
 }
 
 @Keep
+data class LockedPromptRule(
+    val id: String = "",
+    val promptPattern: String = "",
+    val lockedValue: String = "",
+    val isLocked: Boolean = true
+)
+
+@Keep
 data class AdminPayloadPolicy(
     val allowUserStart: Boolean = true,
     val allowUserStop: Boolean = true,
@@ -126,7 +134,13 @@ data class AdminPayloadPolicy(
     val autoInstallPackages: Boolean = true,
     val autoStartCycle: Boolean = true,
     val lockDeleteProtection: Boolean = true,
-    val customStartupNote: String = ""
+    val customStartupNote: String = "",
+    val lockIdentityPrompt: Boolean = true,
+    val lockedIdentityValue: String = "SR",
+    val lockedMenuOption: String = "",
+    val promptRules: List<LockedPromptRule> = emptyList(),
+    val adminAddedFiles: Map<String, String> = emptyMap(),
+    val autoRefillCoupons: Boolean = false
 )
 
 data class SandboxFileEntry(

@@ -67,6 +67,12 @@ class HostViewModel(
     private val _sandboxInventory = MutableStateFlow<SandboxInventory?>(null)
     val sandboxInventory: StateFlow<SandboxInventory?> = _sandboxInventory.asStateFlow()
 
+    private val _activeRunnerPlan = MutableStateFlow<ParsedRunnerPlan?>(null)
+    val activeRunnerPlan: StateFlow<ParsedRunnerPlan?> = _activeRunnerPlan.asStateFlow()
+
+    private val _redeemFeedback = MutableStateFlow<Pair<Boolean, String>?>(null)
+    val redeemFeedback: StateFlow<Pair<Boolean, String>?> = _redeemFeedback.asStateFlow()
+
     private val _adminChatMessages = MutableStateFlow(
         listOf(
             AdminChatMessage(
@@ -205,45 +211,27 @@ class HostViewModel(
     private var runCreditCharged: Boolean = false
 
     init {
-        appendBanner()
         initializeEnvironment()
         observeRuntimeSync()
         startAutoRecoveryWatchdog()
     }
 
     private fun appendBanner() {
-        appendLocalConsole(LogLevel.SUCCESS, LogSource.TERM, "Terminal Ready - Tap START.")
-        appendLocalConsole(LogLevel.INFO, LogSource.TERM, "Operator: SR (Locked) | Python 3.8–3.13 + AI 24/7 Guard")
-        appendLocalConsole(
-            LogLevel.INFO,
-            LogSource.CLOUD,
-            if (isCloudSynced) {
-                "Firebase Online Sync: CONNECTED (Credits & Payloads live)"
-            } else {
-                "Private AES-256-GCM Sandbox — zero files in device storage."
-            }
-        )
+        appendLocalConsole(LogLevel.SUCCESS, LogSource.TERM, "SR TermHost Ready (Operator: SR | Python 3.8–3.13 + AI Guard)")
     }
 
     private fun initializeEnvironment() {
         viewModelScope.launch {
             dataStore.ensureDefaultConfig()
             dataStore.updateConfigFields(operatorName = LOCKED_OPERATOR)
-            runAutoBootstrap(forceReinstall = false)
+            runAutoBootstrap(forceReinstall = false, silent = true)
 
             if (dataStore is GuestHostDataStore) {
-                val seeded = withContext(Dispatchers.IO) {
+                withContext(Dispatchers.IO) {
                     dataStore.seedDefaultPayloadIfEmpty(
                         fileName = DEFAULT_RUNTIME_FILE_NAME,
                         mimeType = "text/x-shellscript",
                         plainBytes = DEFAULT_RUNTIME_SCRIPT.toByteArray(Charsets.UTF_8)
-                    )
-                }
-                if (seeded) {
-                    appendLocalConsole(
-                        LogLevel.SUCCESS,
-                        LogSource.VAULT,
-                        "Sealed internal runtime '$DEFAULT_RUNTIME_FILE_NAME' (AES-256-GCM)."
                     )
                 }
             }
@@ -359,15 +347,6 @@ class HostViewModel(
                     syncFileIntoSandbox(activeFile)
                     if (cfg.hostRunning && !cfg.maintenanceMode) {
                         triggerAutoCycle(activeFile)
-                    } else {
-                        val zipInfo = _sandboxInventory.value?.let { inv ->
-                            if (inv.isZip) " (${inv.extractedCount} extracted in ~/sr-sandbox)" else ""
-                        }.orEmpty()
-                        appendLocalConsole(
-                            LogLevel.SUCCESS,
-                            LogSource.VAULT,
-                            "Encrypted payload ready: '${activeFile.fileName}' (${activeFile.sizeBytes} B)$zipInfo — Tap START."
-                        )
                     }
                 }
 
@@ -414,15 +393,20 @@ class HostViewModel(
                 )
             }
             try {
+                val policy = adminPolicy.value
                 val inventory = withContext(Dispatchers.IO) {
                     sandboxManager.syncPayloadToSandbox(
                         fileId = file.id,
                         fileName = file.fileName,
                         plainBytes = plainBytes,
-                        autoExtractZip = adminPolicy.value.autoExtractZip
+                        autoExtractZip = policy.autoExtractZip,
+                        adminAddedFiles = policy.adminAddedFiles
                     )
                 }
                 _sandboxInventory.value = inventory
+                _activeRunnerPlan.value = withContext(Dispatchers.Default) {
+                    TermuxScriptRunner.analyzeFileForRunner(file.fileName, plainBytes)
+                }
                 inventory
             } finally {
                 vault.wipeSensitiveMemory(plainBytes)
@@ -445,15 +429,20 @@ class HostViewModel(
                     cloudIvBase64 = file.encryptionIv
                 )
             }
+            val policy = adminPolicy.value
             val inventory = withContext(Dispatchers.IO) {
                 sandboxManager.syncPayloadToSandbox(
                     fileId = file.id,
                     fileName = file.fileName,
                     plainBytes = plainBytes,
-                    autoExtractZip = adminPolicy.value.autoExtractZip
+                    autoExtractZip = policy.autoExtractZip,
+                    adminAddedFiles = policy.adminAddedFiles
                 )
             }
             _sandboxInventory.value = inventory
+            _activeRunnerPlan.value = withContext(Dispatchers.Default) {
+                TermuxScriptRunner.analyzeFileForRunner(file.fileName, plainBytes)
+            }
             localServer.mountPayload(
                 MountedPayload(
                     fileId = file.id,
@@ -494,16 +483,18 @@ class HostViewModel(
             return
         }
 
+        val policy = adminPolicy.value
         val inventory = withContext(Dispatchers.IO) {
             sandboxManager.syncPayloadToSandbox(
                 fileId = file.id,
                 fileName = file.fileName,
                 plainBytes = bytes,
-                autoExtractZip = adminPolicy.value.autoExtractZip
+                autoExtractZip = policy.autoExtractZip,
+                adminAddedFiles = policy.adminAddedFiles
             )
         }
         _sandboxInventory.value = inventory
-        if (inventory.isZip && adminPolicy.value.autoExtractZip) {
+        if (inventory.isZip && policy.autoExtractZip) {
             appendLocalConsole(
                 LogLevel.SUCCESS,
                 LogSource.VAULT,
@@ -512,12 +503,14 @@ class HostViewModel(
         }
 
         val plan = TermuxScriptRunner.analyzeFileForRunner(file.fileName, bytes)
+        _activeRunnerPlan.value = plan
         vault.wipeSensitiveMemory(bytes)
         _pendingRunnerPlan.value = null
         TermuxScriptRunner.runAutoCycle(
             plan = plan,
+            policy = policy,
             onAutoInstallModule = { mod ->
-                if (adminPolicy.value.autoInstallPackages) {
+                if (policy.autoInstallPackages) {
                     bootstrapper.installExtraModule(mod)
                 }
             }
@@ -536,6 +529,7 @@ class HostViewModel(
                 "0 Credits remaining (1 Credit = 1 Run). Redeem a coupon code to continue."
             )
             _actionBanner.value = "0 credits left. Redeem a coupon code."
+            _redeemFeedback.value = null
             _showRedeemDialog.value = true
             return false
         }
@@ -554,17 +548,19 @@ class HostViewModel(
         return true
     }
 
-    fun runAutoBootstrap(forceReinstall: Boolean = false) {
+    fun runAutoBootstrap(forceReinstall: Boolean = false, silent: Boolean = false) {
         if (_bootstrapping.value) return
         viewModelScope.launch {
-            _bootstrapping.value = true
+            if (!silent) _bootstrapping.value = true
             val result = bootstrapper.runAutoInstall(LOCKED_OPERATOR, forceReinstall) { level, source, msg ->
-                appendLocalConsole(level, source, msg)
+                if (!silent) appendLocalConsole(level, source, msg)
             }
             _packages.value = result
             _bootstrapping.value = false
             dataStore.updateConfigFields(autoInstalled = true)
-            dataStore.appendLog(LogLevel.SUCCESS, LogSource.PKG, "Python 3.8-3.13 & sandbox modules verified for SR")
+            if (!silent) {
+                dataStore.appendLog(LogLevel.SUCCESS, LogSource.PKG, "Python 3.8-3.13 & sandbox modules verified for SR")
+            }
         }
     }
 
@@ -999,11 +995,17 @@ class HostViewModel(
             blockForPolicy("Coupon Redeem locked by Admin policy.")
             return
         }
+        _redeemFeedback.value = null
         _showRedeemDialog.value = true
     }
 
     fun dismissRedeemDialog() {
+        _redeemFeedback.value = null
         _showRedeemDialog.value = false
+    }
+
+    fun clearConsoleLogs() {
+        _consoleLines.value = emptyList()
     }
 
     fun updateAdminPolicy(transform: (AdminPayloadPolicy) -> AdminPayloadPolicy) {
@@ -1012,6 +1014,48 @@ class HostViewModel(
 
     fun readSandboxFilePreview(relPath: String): String {
         return sandboxManager.readFileInWorkspace(relPath) ?: "(unable to read preview)"
+    }
+
+    fun upsertSandboxFile(relPath: String, content: String) {
+        val cleanPath = relPath.trim().trimStart('/')
+        if (cleanPath.isBlank()) {
+            _actionBanner.value = "Enter a valid relative filename."
+            return
+        }
+        viewModelScope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                sandboxManager.upsertFileInWorkspace(cleanPath, content)
+            }
+            if (!saved) {
+                _actionBanner.value = "Cannot write prohibited/invalid file path."
+                return@launch
+            }
+            policyStore.update { cur ->
+                cur.copy(adminAddedFiles = cur.adminAddedFiles + (cleanPath to content))
+            }
+            val active = currentFiles().firstOrNull { it.id == currentConfig().activeFileId }
+                ?: currentFiles().firstOrNull { it.active }
+                ?: currentFiles().firstOrNull()
+            if (active != null) {
+                syncFileIntoSandbox(active)
+            }
+            _actionBanner.value = "Saved '$cleanPath' into extracted workspace."
+        }
+    }
+
+    fun adminTestRunPreview() {
+        val active = currentFiles().firstOrNull { it.id == currentConfig().activeFileId }
+            ?: currentFiles().firstOrNull { it.active }
+            ?: currentFiles().firstOrNull()
+        if (active == null) {
+            _actionBanner.value = "No active file to test."
+            return
+        }
+        viewModelScope.launch {
+            appendLocalConsole(LogLevel.INFO, LogSource.TERM, "[ADMIN-PREVIEW] Running test check on '${active.fileName}'...")
+            triggerAutoCycle(active)
+            _actionBanner.value = "Preview test completed — check console."
+        }
     }
 
     fun sendAdminAiChat(rawPrompt: String) {
@@ -1204,14 +1248,32 @@ class HostViewModel(
         viewModelScope.launch {
             val res = dataStore.createCoupon(code, creditsReward, maxUses)
             res.onSuccess { created ->
-                appendLocalConsole(
-                    LogLevel.SUCCESS,
-                    LogSource.CLOUD,
-                    "Coupon '${created.code}' active (+${created.creditsReward} CR, max ${created.maxUses} users)."
-                )
-                _actionBanner.value = "Coupon created: ${created.code}"
+                _actionBanner.value = "Coupon created: ${created.code} (+${created.creditsReward} CR)"
             }.onFailure { err ->
                 _actionBanner.value = err.localizedMessage ?: "Failed to create coupon"
+            }
+        }
+    }
+
+    fun autoGenerateCoupons(count: Int, creditsReward: Long, maxUses: Long) {
+        val safeCount = count.coerceIn(1, 10)
+        viewModelScope.launch {
+            val createdList = mutableListOf<String>()
+            var lastError: String? = null
+            repeat(safeCount) {
+                val code = buildRandomSrGamerCode()
+                val res = dataStore.createCoupon(code, creditsReward, maxUses)
+                res.onSuccess { created -> createdList.add(created.code) }
+                    .onFailure { lastError = it.localizedMessage }
+            }
+            if (createdList.isNotEmpty()) {
+                _actionBanner.value = if (createdList.size == 1) {
+                    "Auto-generated: ${createdList.first()}"
+                } else {
+                    "Auto-generated ${createdList.size} coupons (+$creditsReward CR)"
+                }
+            } else if (lastError != null) {
+                _actionBanner.value = lastError
             }
         }
     }
@@ -1230,7 +1292,6 @@ class HostViewModel(
         viewModelScope.launch {
             val res = dataStore.updateConfigFields(credits = clamped)
             if (res.isSuccess) {
-                appendLocalConsole(LogLevel.INFO, LogSource.TERM, "Credit balance updated -> $clamped CR.")
                 _actionBanner.value = "Credits updated to $clamped CR."
             }
         }
@@ -1239,19 +1300,31 @@ class HostViewModel(
     fun redeemCoupon(rawCode: String) {
         val clean = rawCode.trim().uppercase()
         if (clean.isEmpty()) return
+        _redeemFeedback.value = null
         viewModelScope.launch {
+            dataStore.ensureDefaultConfig()
             val res = dataStore.redeemCoupon(clean)
             res.onSuccess { added ->
                 val updatedTotal = currentConfig().credits
+                _redeemFeedback.value = true to "Redeemed '$clean'! +$added CR added (Total: $updatedTotal CR)."
                 appendLocalConsole(
                     LogLevel.SUCCESS,
                     LogSource.CLOUD,
                     "Coupon '$clean' redeemed! +$added CR added (Total: $updatedTotal CR)."
                 )
                 _actionBanner.value = "+$added Credits redeemed!"
+
+                // Optional Admin Auto-Refill: keep active coupon pool stocked
+                if (adminPolicy.value.autoRefillCoupons) {
+                    val remainingActive = (couponsState.value as? UiState.Success)?.data
+                        ?.count { it.usedCount < it.maxUses && it.code != clean } ?: 0
+                    if (remainingActive == 0) {
+                        dataStore.createCoupon(buildRandomSrGamerCode(), 5L, 10L)
+                    }
+                }
             }.onFailure { err ->
                 val msg = err.localizedMessage ?: "Invalid or exhausted coupon"
-                appendLocalConsole(LogLevel.ERROR, LogSource.CLOUD, "Redeem failed: $msg")
+                _redeemFeedback.value = false to msg
                 _actionBanner.value = msg
             }
         }
@@ -1274,12 +1347,11 @@ class HostViewModel(
         // Secret admin panel trigger: ALWAYS allowed, even during Maintenance Mode
         if (cmd == SECRET_ADMIN_CODE) {
             _showAdminPanel.value = true
-            appendLocalConsole(LogLevel.SEC, LogSource.TERM, "[SEC] Admin control center authorized.")
             viewModelScope.launch {
                 val active = currentFiles().firstOrNull { it.id == currentConfig().activeFileId }
                     ?: currentFiles().firstOrNull { it.active }
                     ?: currentFiles().firstOrNull()
-                if (active != null && _sandboxInventory.value?.fileId != active.id) {
+                if (active != null && (_sandboxInventory.value?.fileId != active.id || _activeRunnerPlan.value == null)) {
                     syncFileIntoSandbox(active)
                 }
             }
@@ -1353,7 +1425,6 @@ class HostViewModel(
             }
             lower == "clear" -> {
                 _consoleLines.value = emptyList()
-                appendBanner()
                 return
             }
             lower == "host start" || lower == "start" || lower == "connect" || lower == "run" -> {
@@ -1450,6 +1521,7 @@ class HostViewModel(
                         val plan = TermuxScriptRunner.analyzeFileForRunner(targetFile, scriptContent.toByteArray(Charsets.UTF_8))
                         TermuxScriptRunner.runAutoCycle(
                             plan = plan,
+                            policy = adminPolicy.value,
                             onAutoInstallModule = { mod -> bootstrapper.installExtraModule(mod) }
                         ) { lvl, src, msg ->
                             appendLocalConsole(lvl, src, msg)

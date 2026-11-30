@@ -139,7 +139,7 @@ class ExampleUnitTest {
         ) { _, _, msg -> logged.add(msg) }
 
         assertTrue(installed.containsAll(listOf("requests", "colorama", "aiohttp")))
-        assertTrue(logged.any { it.contains("ZIP Vault Sealed") })
+        assertTrue(logged.any { it.contains("ZIP Workspace Active") })
         assertTrue(logged.any { it.contains("ZIP Running for SR") })
         assertTrue(logged.any { it.contains("Auto-Cycle LIVE") })
     }
@@ -225,8 +225,60 @@ class ExampleUnitTest {
 
             val rmOut = mgr.executeShellCommand("rm main.py").orEmpty().joinToString(" ")
             assertTrue(rmOut.contains("PROTECTED"))
+
+            assertTrue(mgr.upsertFileInWorkspace("bot_dir/extra.env", "PORT=8090\nTOKEN=SR_OK\n"))
+            val findOut = mgr.executeShellCommand("find extra").orEmpty().joinToString(" ")
+            assertTrue(findOut.contains("extra.env"))
+
+            val grepOut = mgr.executeShellCommand("grep TOKEN extra.env").orEmpty().joinToString("\n")
+            assertTrue(grepOut.contains("TOKEN=SR_OK"))
+
+            val wcOut = mgr.executeShellCommand("wc extra.env").orEmpty().joinToString(" ")
+            assertTrue(wcOut.contains("extra.env"))
+
+            val cpOut = mgr.executeShellCommand("cp extra.env copy.env").orEmpty().joinToString(" ")
+            assertTrue(cpOut.contains("copy.env"))
         } finally {
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun `termux script runner applies admin locked prompt rules, locked identity, and locked menu option`() = runBlocking {
+        val script = """
+            #!/usr/bin/env python3.12
+            [1] Fast Node
+            [2] Backup Node
+            name = input("Enter your name: ")
+            token = input("Enter API token: ")
+            print("Running as {NAME}")
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+
+        val plan = TermuxScriptRunner.analyzeFileForRunner("locked_bot.py", script)
+        assertTrue(plan.detectedPrompts.any { it.contains("API token", ignoreCase = true) })
+
+        val policy = com.example.data.model.AdminPayloadPolicy(
+            lockIdentityPrompt = true,
+            lockedIdentityValue = "SR_ADMIN",
+            lockedMenuOption = "2",
+            promptRules = listOf(
+                com.example.data.model.LockedPromptRule(
+                    id = "r1",
+                    promptPattern = "API token",
+                    lockedValue = "LOCKED_TOK_99",
+                    isLocked = true
+                )
+            )
+        )
+
+        val logged = mutableListOf<String>()
+        TermuxScriptRunner.runAutoCycle(plan = plan, policy = policy) { _, _, msg ->
+            logged.add(msg)
+        }
+
+        assertTrue(logged.any { it.contains("ADMIN-LOCK -> [2] Backup Node") })
+        assertTrue(logged.any { it.contains("Locked 'SR_ADMIN'") })
+        assertTrue(logged.any { it.contains("Rule 'API token' -> Auto-entered 'LOCKED_TOK_99'") })
+        assertTrue(logged.any { it.contains("Running as SR_ADMIN") })
     }
 }

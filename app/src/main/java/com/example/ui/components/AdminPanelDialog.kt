@@ -1,7 +1,5 @@
 package com.example.ui.components
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -20,10 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
@@ -31,11 +26,8 @@ import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.ConfirmationNumber
-import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.AlertDialog
@@ -43,15 +35,12 @@ import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -65,10 +54,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.data.model.AdminChatMessage
@@ -77,35 +64,32 @@ import com.example.data.model.CouponCode
 import com.example.data.model.HostConfig
 import com.example.data.model.HostedFile
 import com.example.data.model.SandboxInventory
+import com.example.server.ParsedRunnerPlan
 import com.example.ui.theme.AmberContainer
 import com.example.ui.theme.AmberMaint
 import com.example.ui.theme.AmberOnContainer
 import com.example.ui.theme.CrimsonContainer
 import com.example.ui.theme.CrimsonLock
 import com.example.ui.theme.CyanContainer
-import com.example.ui.theme.CyanOnContainer
 import com.example.ui.theme.CyanSecondary
-import com.example.ui.theme.EmeraldContainer
-import com.example.ui.theme.EmeraldOnContainer
 import com.example.ui.theme.EmeraldPrimary
-import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.SlateBorder
 import com.example.ui.theme.SlateSurface
 import com.example.ui.theme.TerminalBg
 import com.example.ui.theme.TextPrimary
-import com.example.ui.theme.TextSecondary
 
 /**
  * Hidden Admin Panel unlocked exclusively via secret Terminal command `1298`.
  * Allows admin to upload/create/activate/delete hosted files, inspect extracted ZIP/script previews,
- * lock/unlock specific user options, chat with Gemini AI + Auto-Configure, generate SR-GAMER-... coupons,
- * and toggle strict Maintenance Mode.
+ * lock prompt/input values and user options, chat with Gemini AI + Auto-Configure,
+ * auto-generate SR-GAMER-... coupons, and control Maintenance Mode & node settings.
  */
 @Composable
 fun AdminPanelDialog(
     config: HostConfig,
     adminPolicy: AdminPayloadPolicy,
     sandboxInventory: SandboxInventory?,
+    activeRunnerPlan: ParsedRunnerPlan?,
     adminChatMessages: List<AdminChatMessage>,
     adminAiBusy: Boolean,
     adminAiError: String?,
@@ -117,12 +101,18 @@ fun AdminPanelDialog(
     onDeleteFile: (HostedFile) -> Unit,
     onUpdatePolicy: ((AdminPayloadPolicy) -> AdminPayloadPolicy) -> Unit,
     onReadSandboxFile: (String) -> String,
+    onUpsertSandboxFile: (relPath: String, content: String) -> Unit,
+    onAdminTestRun: () -> Unit,
     onSendAiChat: (String) -> Unit,
     onAiAutoConfigure: (String) -> Unit,
     onGenerateCoupon: (customCodeOrBlank: String, creditsReward: Long, maxUses: Long) -> Unit,
+    onAutoGenerateCoupons: (count: Int, creditsReward: Long, maxUses: Long) -> Unit,
     onDeleteCoupon: (String) -> Unit,
     onAdjustCredits: (Long) -> Unit,
     onToggleMaintenance: (Boolean) -> Unit,
+    onSaveNodeSettings: (nodeName: String, maintMessage: String, portText: String) -> Unit,
+    onClearConsole: () -> Unit,
+    onProbeHost: () -> Unit,
     onLockVault: () -> Unit,
     onReinstallPackages: () -> Unit,
     onDismiss: () -> Unit
@@ -135,10 +125,6 @@ fun AdminPanelDialog(
         mutableStateOf(sandboxInventory?.entryPoint ?: sandboxInventory?.files?.firstOrNull { !it.isDirectory }?.relativePath)
     }
     var aiPromptInput by remember { mutableStateOf("") }
-
-    var customCouponInput by remember { mutableStateOf("") }
-    var couponCreditsInput by remember { mutableStateOf("5") }
-    var couponMaxUsersInput by remember { mutableStateOf("10") }
 
     val filePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -235,7 +221,6 @@ fun AdminPanelDialog(
                 ) {
                     when (activeSection) {
                         0 -> {
-                            // Hosted Files Management
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -256,25 +241,42 @@ fun AdminPanelDialog(
                                     Text("Upload File", maxLines = 1)
                                 }
 
-                                    OutlinedButton(
-                                        onClick = { showCreateScriptDialog = true },
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .height(48.dp)
-                                            .testTag("admin_create_script_button"),
-                                        border = BorderStroke(1.dp, CyanSecondary)
-                                    ) {
-                                        Icon(Icons.Filled.Add, contentDescription = null, tint = CyanSecondary, modifier = Modifier.size(18.dp))
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text("New Script", color = CyanSecondary, maxLines = 1)
-                                    }
+                                OutlinedButton(
+                                    onClick = { showCreateScriptDialog = true },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("admin_create_script_button"),
+                                    border = BorderStroke(1.dp, CyanSecondary)
+                                ) {
+                                    Icon(Icons.Filled.Add, contentDescription = null, tint = CyanSecondary, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("New Script", color = CyanSecondary, maxLines = 1)
                                 }
+                            }
 
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
                                 Text(
                                     text = "Supports .zip, .py, .sh (5 MB+ up to 10 MB encrypted vault).",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = CyanSecondary
+                                    color = CyanSecondary,
+                                    modifier = Modifier.weight(1f)
                                 )
+                                if (sandboxInventory != null) {
+                                    TextButton(
+                                        onClick = { activeSection = 1 },
+                                        modifier = Modifier.height(48.dp)
+                                    ) {
+                                        Icon(Icons.Filled.FolderOpen, contentDescription = null, tint = AmberMaint, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("Preview", color = AmberMaint)
+                                    }
+                                }
+                            }
 
                             if (hostedFiles.isEmpty()) {
                                 Surface(
@@ -346,184 +348,19 @@ fun AdminPanelDialog(
                             }
                         }
 
-                        1 -> {
-                            // Preview Extracted ZIP / Script & User Option Locks
-                            Surface(
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = MaterialTheme.shapes.medium,
-                                color = TerminalBg,
-                                border = BorderStroke(1.dp, CyanSecondary.copy(alpha = 0.6f))
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                        ) {
-                                            Icon(Icons.Filled.FolderOpen, contentDescription = null, tint = CyanSecondary, modifier = Modifier.size(18.dp))
-                                            Text(
-                                                text = sandboxInventory?.sourceFileName ?: "No Active Payload",
-                                                style = MaterialTheme.typography.labelLarge,
-                                                color = CyanSecondary,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                        StatusPill(
-                                            label = if (sandboxInventory?.isZip == true) "${sandboxInventory.extractedCount} files" else "Script",
-                                            containerColor = EmeraldContainer,
-                                            contentColor = EmeraldOnContainer
-                                        )
-                                    }
-
-                                    if (sandboxInventory == null) {
-                                        Text(
-                                            text = "Activate or upload a .zip/.py/.sh file to inspect its extracted Termux workspace and code preview.",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = TextSecondary
-                                        )
-                                    } else {
-                                        Text(
-                                            text = "Sandbox: ${sandboxInventory.workspacePath} | Entry: ${sandboxInventory.entryPoint ?: "auto"}",
-                                            fontFamily = JetBrainsMonoFontFamily,
-                                            fontSize = 11.sp,
-                                            color = EmeraldPrimary
-                                        )
-                                        if (sandboxInventory.files.isNotEmpty()) {
-                                            Row(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .horizontalScroll(rememberScrollState()),
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                            ) {
-                                                sandboxInventory.files.filter { !it.isDirectory }.take(12).forEach { entry ->
-                                                    val isSel = selectedPreviewFile == entry.relativePath
-                                                    AssistChip(
-                                                        onClick = { selectedPreviewFile = entry.relativePath },
-                                                        label = {
-                                                            Text(
-                                                                text = entry.relativePath.substringAfterLast('/'),
-                                                                maxLines = 1,
-                                                                color = if (isSel) AmberMaint else TextPrimary
-                                                            )
-                                                        }
-                                                    )
-                                                }
-                                            }
-                                        }
-                                        val codeBody = remember(selectedPreviewFile, sandboxInventory.fileId) {
-                                            val sel = selectedPreviewFile
-                                            if (sel != null) onReadSandboxFile(sel) else sandboxInventory.previewSnippet
-                                        }
-                                        Surface(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            shape = MaterialTheme.shapes.small,
-                                            color = SlateSurface,
-                                            border = BorderStroke(1.dp, SlateBorder)
-                                        ) {
-                                            Text(
-                                                text = codeBody.ifBlank { "(binary or empty file)" }.take(900),
-                                                fontFamily = JetBrainsMonoFontFamily,
-                                                fontSize = 11.sp,
-                                                color = TextPrimary,
-                                                modifier = Modifier.padding(10.dp)
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-
-                            Text("User Option Locks & Automation", style = MaterialTheme.typography.titleMedium)
-
-                            PolicyToggleRow(
-                                title = "Allow User START",
-                                subtitle = "Enable/Lock the START action pill",
-                                checked = adminPolicy.allowUserStart,
-                                onCheckedChange = { v -> onUpdatePolicy { it.copy(allowUserStart = v) } }
-                            )
-                            PolicyToggleRow(
-                                title = "Allow User STOP",
-                                subtitle = "Lock to prevent user from stopping 24/7 host",
-                                checked = adminPolicy.allowUserStop,
-                                onCheckedChange = { v -> onUpdatePolicy { it.copy(allowUserStop = v) } }
-                            )
-                            PolicyToggleRow(
-                                title = "Allow User RESTART",
-                                subtitle = "Enable/Lock RESTART action pill",
-                                checked = adminPolicy.allowUserRestart,
-                                onCheckedChange = { v -> onUpdatePolicy { it.copy(allowUserRestart = v) } }
-                            )
-                            PolicyToggleRow(
-                                title = "Allow Termux Shell Commands",
-                                subtitle = "Enable/Lock ls, cd, cat, python3, bash commands",
-                                checked = adminPolicy.allowUserShell,
-                                onCheckedChange = { v -> onUpdatePolicy { it.copy(allowUserShell = v) } }
-                            )
-                            PolicyToggleRow(
-                                title = "Allow Floating HUD Overlay",
-                                subtitle = "Enable/Lock zero-permission mini overlay",
-                                checked = adminPolicy.allowUserOverlay,
-                                onCheckedChange = { v -> onUpdatePolicy { it.copy(allowUserOverlay = v) } }
-                            )
-                            PolicyToggleRow(
-                                title = "Allow Coupon Redeem",
-                                subtitle = "Enable/Lock credit coupon redemption",
-                                checked = adminPolicy.allowUserRedeem,
-                                onCheckedChange = { v -> onUpdatePolicy { it.copy(allowUserRedeem = v) } }
-                            )
-                            PolicyToggleRow(
-                                title = "Auto-Extract ZIP Sandbox",
-                                subtitle = "Automatically extract .zip safely in ~/sr-sandbox",
-                                checked = adminPolicy.autoExtractZip,
-                                onCheckedChange = { v -> onUpdatePolicy { it.copy(autoExtractZip = v) } }
-                            )
-                            PolicyToggleRow(
-                                title = "Auto-Install Python Modules",
-                                subtitle = "Auto-install requirements & pip imports on start",
-                                checked = adminPolicy.autoInstallPackages,
-                                onCheckedChange = { v -> onUpdatePolicy { it.copy(autoInstallPackages = v) } }
-                            )
-                            PolicyToggleRow(
-                                title = "Auto-Start 24/7 Cycle",
-                                subtitle = "Run detected script & auto-identity SR on START",
-                                checked = adminPolicy.autoStartCycle,
-                                onCheckedChange = { v -> onUpdatePolicy { it.copy(autoStartCycle = v) } }
-                            )
-                            Surface(
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = MaterialTheme.shapes.medium,
-                                color = EmeraldContainer.copy(alpha = 0.35f),
-                                border = BorderStroke(1.dp, EmeraldPrimary.copy(alpha = 0.65f))
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(10.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text("Delete Protection: PERMANENT LOCK", style = MaterialTheme.typography.labelLarge, color = EmeraldPrimary)
-                                        Text(
-                                            text = "Encrypted payloads & extracted files cannot be wiped by user rm commands.",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = TextSecondary
-                                        )
-                                    }
-                                    Icon(Icons.Filled.Lock, contentDescription = "Delete Protected", tint = EmeraldPrimary)
-                                }
-                            }
-                        }
+                        1 -> AdminPreviewAndLocksSection(
+                            adminPolicy = adminPolicy,
+                            sandboxInventory = sandboxInventory,
+                            activeRunnerPlan = activeRunnerPlan,
+                            selectedPreviewFile = selectedPreviewFile,
+                            onSelectPreviewFile = { selectedPreviewFile = it },
+                            onReadSandboxFile = onReadSandboxFile,
+                            onUpsertSandboxFile = onUpsertSandboxFile,
+                            onAdminTestRun = onAdminTestRun,
+                            onUpdatePolicy = onUpdatePolicy
+                        )
 
                         2 -> {
-                            // Gemini AI Chat + Auto-Configure
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -653,219 +490,29 @@ fun AdminPanelDialog(
                             }
                         }
 
-                        3 -> {
-                            // Credits Quick Controls
-                            Surface(
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = MaterialTheme.shapes.medium,
-                                color = TerminalBg,
-                                border = BorderStroke(1.dp, SlateBorder)
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text("Session Credits (1 CR = 1 Run)", style = MaterialTheme.typography.labelLarge)
-                                        StatusPill("${config.credits} CR", EmeraldContainer, EmeraldOnContainer)
-                                    }
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        listOf(1L, 5L, 10L).forEach { add ->
-                                            OutlinedButton(
-                                                onClick = { onAdjustCredits((config.credits + add).coerceAtMost(100000L)) },
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .height(48.dp)
-                                            ) {
-                                                Text("+$add", color = EmeraldPrimary)
-                                            }
-                                        }
-                                        OutlinedButton(
-                                            onClick = { onAdjustCredits(0L) },
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .height(48.dp)
-                                        ) {
-                                            Text("Zero", color = CrimsonLock)
-                                        }
-                                    }
-                                }
-                            }
+                        3 -> AdminCouponsSection(
+                            config = config,
+                            adminPolicy = adminPolicy,
+                            coupons = coupons,
+                            onAdjustCredits = onAdjustCredits,
+                            onAutoGenerateCoupons = onAutoGenerateCoupons,
+                            onGenerateCoupon = onGenerateCoupon,
+                            onDeleteCoupon = onDeleteCoupon,
+                            onUpdatePolicy = onUpdatePolicy
+                        )
 
-                            HorizontalDivider(color = SlateBorder)
-
-                            // Coupon Generator (SR-GAMER-... or Custom)
-                            Text("Generate Redeem Coupon", style = MaterialTheme.typography.titleMedium)
-
-                            OutlinedTextField(
-                                value = customCouponInput,
-                                onValueChange = { customCouponInput = it.uppercase().take(40) },
-                                label = { Text("Custom Code (leave blank for random SR-GAMER-...)") },
-                                placeholder = { Text("Auto: SR-GAMER-XXXXXX") },
-                                singleLine = true,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("admin_custom_coupon_input")
-                            )
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                OutlinedTextField(
-                                    value = couponCreditsInput,
-                                    onValueChange = { couponCreditsInput = it.filter { ch -> ch.isDigit() }.take(5) },
-                                    label = { Text("Credits / User") },
-                                    singleLine = true,
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                    modifier = Modifier.weight(1f)
-                                )
-                                OutlinedTextField(
-                                    value = couponMaxUsersInput,
-                                    onValueChange = { couponMaxUsersInput = it.filter { ch -> ch.isDigit() }.take(4) },
-                                    label = { Text("Max Users") },
-                                    singleLine = true,
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-
-                            Button(
-                                onClick = {
-                                    val reward = couponCreditsInput.toLongOrNull()?.coerceIn(1L, 100000L) ?: 1L
-                                    val maxUsers = couponMaxUsersInput.toLongOrNull()?.coerceIn(1L, 10000L) ?: 1L
-                                    onGenerateCoupon(customCouponInput.trim(), reward, maxUsers)
-                                    customCouponInput = ""
-                                },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(48.dp)
-                                    .testTag("admin_generate_coupon_button"),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = AmberMaint,
-                                    contentColor = TerminalBg
-                                )
-                            ) {
-                                Icon(Icons.Filled.ConfirmationNumber, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Generate Coupon Code")
-                            }
-
-                            if (coupons.isNotEmpty()) {
-                                Text("Active Coupons (${coupons.size})", style = MaterialTheme.typography.labelLarge)
-                                coupons.forEach { coupon ->
-                                    Surface(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        shape = MaterialTheme.shapes.medium,
-                                        color = TerminalBg,
-                                        border = BorderStroke(1.dp, SlateBorder)
-                                    ) {
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                        ) {
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    text = coupon.code,
-                                                    style = MaterialTheme.typography.labelLarge,
-                                                    color = CyanSecondary
-                                                )
-                                                Text(
-                                                    text = "+${coupon.creditsReward} CR  •  ${coupon.usedCount}/${coupon.maxUses} users used",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
-                                            }
-                                            IconButton(
-                                                onClick = {
-                                                    val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                                    cb?.setPrimaryClip(ClipData.newPlainText("Coupon", coupon.code))
-                                                },
-                                                modifier = Modifier.size(48.dp)
-                                            ) {
-                                                Icon(Icons.Filled.ContentCopy, contentDescription = "Copy Code", tint = EmeraldPrimary)
-                                            }
-                                            IconButton(
-                                                onClick = { onDeleteCoupon(coupon.code) },
-                                                modifier = Modifier.size(48.dp)
-                                            ) {
-                                                Icon(Icons.Filled.Delete, contentDescription = "Delete Coupon", tint = CrimsonLock)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        else -> {
-                            // Admin System Controls
-                            Surface(
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = MaterialTheme.shapes.medium,
-                                color = TerminalBg,
-                                border = BorderStroke(1.dp, SlateBorder)
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(12.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text("Maintenance Mode Lock (Admin 1298 Only)", style = MaterialTheme.typography.labelLarge)
-                                        Text(
-                                            text = "Disables ALL user buttons & commands; only Admin (1298) works.",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                    Switch(
-                                        checked = config.maintenanceMode,
-                                        onCheckedChange = onToggleMaintenance,
-                                        colors = SwitchDefaults.colors(
-                                            checkedThumbColor = TerminalBg,
-                                            checkedTrackColor = AmberMaint
-                                        )
-                                    )
-                                }
-                            }
-
-                            Button(
-                                onClick = {
-                                    onDismiss()
-                                    onLockVault()
-                                },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(48.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = CrimsonLock)
-                            ) {
-                                Icon(Icons.Filled.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Lock Vault & Wipe Memory")
-                            }
-
-                            OutlinedButton(
-                                onClick = onReinstallPackages,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(48.dp),
-                                border = BorderStroke(1.dp, CyanSecondary)
-                            ) {
-                                Text("Re-Install All Python (3.8–3.13) & Packages", color = CyanSecondary)
-                            }
-                        }
+                        else -> AdminSystemSection(
+                            config = config,
+                            adminPolicy = adminPolicy,
+                            onToggleMaintenance = onToggleMaintenance,
+                            onSaveNodeSettings = onSaveNodeSettings,
+                            onUpdatePolicy = onUpdatePolicy,
+                            onClearConsole = onClearConsole,
+                            onProbeHost = onProbeHost,
+                            onLockVault = onLockVault,
+                            onReinstallPackages = onReinstallPackages,
+                            onDismiss = onDismiss
+                        )
                     }
                 }
             }
@@ -973,48 +620,6 @@ private fun AdminCreateScriptDialog(
             }
         }
     )
-}
-
-@Composable
-private fun PolicyToggleRow(
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit
-) {
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable { onCheckedChange(!checked) },
-        shape = MaterialTheme.shapes.medium,
-        color = TerminalBg,
-        border = BorderStroke(1.dp, if (checked) EmeraldPrimary.copy(alpha = 0.55f) else SlateBorder)
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(title, style = MaterialTheme.typography.labelLarge)
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = TextSecondary
-                )
-            }
-            Switch(
-                checked = checked,
-                onCheckedChange = onCheckedChange,
-                colors = SwitchDefaults.colors(
-                    checkedThumbColor = TerminalBg,
-                    checkedTrackColor = EmeraldPrimary
-                )
-            )
-        }
-    }
 }
 
 private fun readPickedAdminFile(context: Context, uri: Uri): Triple<String, String, ByteArray>? {
