@@ -46,6 +46,8 @@ interface HostDataStore {
 
     suspend fun deleteHostedFile(fileId: String, wasActive: Boolean): Result<Unit>
 
+    suspend fun resolveCloudCiphertext(file: HostedFile): String
+
     suspend fun createCoupon(code: String, creditsReward: Long, maxUses: Long): Result<CouponCode>
 
     suspend fun deleteCoupon(code: String): Result<Unit>
@@ -115,6 +117,9 @@ class FirestoreHostDataStore(
 
     override suspend fun deleteHostedFile(fileId: String, wasActive: Boolean): Result<Unit> =
         repo.deleteHostedFile(uid, fileId, wasActive)
+
+    override suspend fun resolveCloudCiphertext(file: HostedFile): String =
+        repo.resolveCloudCiphertext(uid, file)
 
     override suspend fun createCoupon(code: String, creditsReward: Long, maxUses: Long): Result<CouponCode> =
         repo.createCoupon(uid, code, creditsReward, maxUses)
@@ -265,6 +270,8 @@ class GuestHostDataStore(
         }
         return Result.success(Unit)
     }
+
+    override suspend fun resolveCloudCiphertext(file: HostedFile): String = file.encryptedPayload
 
     override suspend fun createCoupon(code: String, creditsReward: Long, maxUses: Long): Result<CouponCode> {
         val clean = code.trim().uppercase()

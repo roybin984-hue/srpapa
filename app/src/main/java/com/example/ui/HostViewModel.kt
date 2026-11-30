@@ -322,11 +322,12 @@ class HostViewModel(
 
     private suspend fun mountAndStartServer(cfg: HostConfig, file: HostedFile) {
         try {
+            val cipherText = dataStore.resolveCloudCiphertext(file)
             val plainBytes = withContext(Dispatchers.Default) {
                 vault.openInMemory(
                     uid = currentUserId,
                     fileId = file.id,
-                    cloudCipherBase64 = file.encryptedPayload,
+                    cloudCipherBase64 = cipherText,
                     cloudIvBase64 = file.encryptionIv
                 )
             }
@@ -353,11 +354,12 @@ class HostViewModel(
 
     private suspend fun triggerInteractiveRunner(file: HostedFile) {
         val bytes = try {
+            val cipherText = dataStore.resolveCloudCiphertext(file)
             withContext(Dispatchers.Default) {
                 vault.openInMemory(
                     uid = currentUserId,
                     fileId = file.id,
-                    cloudCipherBase64 = file.encryptedPayload,
+                    cloudCipherBase64 = cipherText,
                     cloudIvBase64 = file.encryptionIv
                 )
             }
@@ -734,9 +736,9 @@ class HostViewModel(
 
     fun uploadHostedFile(fileName: String, mimeType: String, plainBytes: ByteArray) {
         val cleanName = fileName.trim().ifEmpty { "payload.py" }.take(128)
-        if (plainBytes.size > 700_000) {
+        if (plainBytes.size > MAX_UPLOAD_BYTES) {
             vault.wipeSensitiveMemory(plainBytes)
-            _actionBanner.value = "File exceeds 700 KB encrypted limit."
+            _actionBanner.value = "File exceeds 10 MB encrypted limit."
             return
         }
         val plainSizeBytes = plainBytes.size.toLong()
@@ -1049,6 +1051,7 @@ class HostViewModel(
 
     companion object {
         const val LOCKED_OPERATOR = "SR"
+        const val MAX_UPLOAD_BYTES = 10 * 1024 * 1024
         private const val SECRET_ADMIN_CODE = "1298"
         private val PYTHON_VERSION_CMD_REGEX = Regex("""^python3\.(8|9|10|11|12|13)(?:\s+--version)?$""")
         private const val DEFAULT_RUNTIME_FILE_NAME = "sr_node_entry.sh"

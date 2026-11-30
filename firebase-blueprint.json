@@ -99,7 +99,7 @@
         },
         "sizeBytes": {
           "type": "integer",
-          "description": "Plaintext byte length (max 700000)."
+          "description": "Plaintext byte length (up to 10485760 bytes / 10 MB)."
         },
         "sha256Hash": {
           "type": "string",
@@ -140,6 +140,30 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "HostedFileChunk": {
+      "title": "HostedFileChunk",
+      "description": "Chunk of Base64-encoded AES-256-GCM ciphertext for large files (5 MB - 10 MB).",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated Firebase UID of the file owner."
+        },
+        "fileId": {
+          "type": "string",
+          "description": "Parent HostedFile ID."
+        },
+        "chunkIndex": {
+          "type": "integer",
+          "description": "Zero-based chunk order index."
+        },
+        "data": {
+          "type": "string",
+          "description": "Base64 ciphertext chunk (max 750000 chars)."
+        }
+      },
+      "required": ["userId", "fileId", "chunkIndex", "data"]
     },
     "TerminalLogEntry": {
       "title": "TerminalLogEntry",
@@ -235,6 +259,10 @@
     "/users/{userId}/hostedFiles/{fileId}": {
       "schema": { "$ref": "#/entities/HostedFile" },
       "description": "User-isolated AES-256-GCM encrypted hosted file records."
+    },
+    "/users/{userId}/hostedFiles/{fileId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/HostedFileChunk" },
+      "description": "Encrypted ciphertext chunks for files larger than 700 KB (supports 5 MB - 10 MB)."
     },
     "/users/{userId}/logs/{logId}": {
       "schema": { "$ref": "#/entities/TerminalLogEntry" },

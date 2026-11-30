@@ -51,7 +51,7 @@ service cloud.firestore {
       return data.userId is string && data.userId == request.auth.uid &&
              data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 128 &&
              data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 128 &&
-             data.sizeBytes is int && data.sizeBytes >= 0 && data.sizeBytes <= 700000 &&
+             data.sizeBytes is int && data.sizeBytes >= 0 && data.sizeBytes <= 10485760 &&
              data.sha256Hash is string && data.sha256Hash.size() == 64 &&
              data.encryptedPayload is string && data.encryptedPayload.size() >= 1 && data.encryptedPayload.size() <= 950000 &&
              data.encryptionIv is string && data.encryptionIv.size() >= 1 && data.encryptionIv.size() <= 64 &&
@@ -133,6 +133,23 @@ service cloud.firestore {
                        ]);
 
       allow delete: if isOwner(userId) && isValidId(fileId);
+
+      match /chunks/{chunkId} {
+        allow list: if isOwner(userId);
+        allow get: if isOwner(userId) && isValidId(chunkId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(chunkId) &&
+                         incoming().keys().hasAll(['userId', 'fileId', 'chunkIndex', 'data']) &&
+                         incoming().keys().hasOnly(['userId', 'fileId', 'chunkIndex', 'data']) &&
+                         incoming().userId == userId &&
+                         incoming().fileId == fileId &&
+                         incoming().chunkIndex is int && incoming().chunkIndex >= 0 && incoming().chunkIndex <= 100 &&
+                         incoming().data is string && incoming().data.size() >= 1 && incoming().data.size() <= 750000;
+
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(chunkId);
+      }
     }
 
     match /users/{userId}/logs/{logId} {

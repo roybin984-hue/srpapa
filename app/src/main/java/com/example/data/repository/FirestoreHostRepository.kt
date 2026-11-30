@@ -258,11 +258,35 @@ class FirestoreHostRepository(
             check(uid == userId) { "Signed-in user mismatch." }
             require(fileId.matches(ID_REGEX)) { "Invalid file ID format" }
             require(fileName.isNotBlank() && fileName.length <= 128) { "Invalid filename length" }
-            require(sizeBytes in 0L..700_000L) { "File exceeds 700 KB encrypted vault limit" }
-            require(envelope.ciphertextBase64.length in 1..950_000) { "Encrypted payload too large" }
+            require(sizeBytes in 0L..MAX_UPLOAD_BYTES) { "File exceeds 10 MB encrypted vault limit" }
+            require(envelope.ciphertextBase64.isNotEmpty()) { "Encrypted payload is empty" }
             require(envelope.sha256Hex.length == 64) { "Invalid SHA-256 digest" }
 
             val filesCol = db.collection("users").document(uid).collection("hostedFiles")
+            val fileDocRef = filesCol.document(fileId)
+            val isChunked = envelope.ciphertextBase64.length > INLINE_CIPHER_MAX_CHARS
+
+            if (isChunked) {
+                val chunks = envelope.ciphertextBase64.chunked(CHUNK_SIZE_CHARS)
+                chunks.chunked(20).forEachIndexed { batchIdx, group ->
+                    val chunkBatch = db.batch()
+                    group.forEachIndexed { offset, chunkData ->
+                        val index = batchIdx * 20 + offset
+                        val chunkId = "chunk_${index.toString().padStart(4, '0')}"
+                        chunkBatch.set(
+                            fileDocRef.collection("chunks").document(chunkId),
+                            mapOf(
+                                "userId" to uid,
+                                "fileId" to fileId,
+                                "chunkIndex" to index.toLong(),
+                                "data" to chunkData
+                            )
+                        )
+                    }
+                    chunkBatch.commit().await()
+                }
+            }
+
             val batch = db.batch()
 
             for (oldId in existingFileIdsToDeactivate) {
@@ -280,13 +304,13 @@ class FirestoreHostRepository(
                 "mimeType" to mimeType.ifBlank { "application/octet-stream" }.take(128),
                 "sizeBytes" to sizeBytes,
                 "sha256Hash" to envelope.sha256Hex,
-                "encryptedPayload" to envelope.ciphertextBase64,
+                "encryptedPayload" to if (isChunked) CHUNKED_MARKER else envelope.ciphertextBase64,
                 "encryptionIv" to envelope.ivBase64,
                 "active" to true,
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
-            batch.set(filesCol.document(fileId), payload)
+            batch.set(fileDocRef, payload)
 
             val configRef = db.collection("users").document(uid)
                 .collection("config").document(CONFIG_DOC_ID)
@@ -308,6 +332,19 @@ class FirestoreHostRepository(
         }
     }
 
+    suspend fun resolveCloudCiphertext(userId: String, file: HostedFile): String {
+        if (file.encryptedPayload != CHUNKED_MARKER) return file.encryptedPayload
+        val uid = requireUserId()
+        check(uid == userId) { "Signed-in user mismatch." }
+        val snap = db.collection("users").document(uid)
+            .collection("hostedFiles").document(file.id)
+            .collection("chunks")
+            .orderBy("chunkIndex", Query.Direction.ASCENDING)
+            .get()
+            .await()
+        return snap.documents.joinToString(separator = "") { it.getString("data") ?: "" }
+    }
+
     suspend fun deleteHostedFile(userId: String, fileId: String, wasActive: Boolean): Result<Unit> {
         val docPath = "users/$userId/hostedFiles/$fileId"
         return try {
@@ -315,9 +352,18 @@ class FirestoreHostRepository(
             check(uid == userId) { "Signed-in user mismatch." }
             require(fileId.matches(ID_REGEX)) { "Invalid file ID" }
 
-            val batch = db.batch()
             val fileRef = db.collection("users").document(uid)
                 .collection("hostedFiles").document(fileId)
+            val chunkDocs = fileRef.collection("chunks").get().await().documents
+            if (chunkDocs.isNotEmpty()) {
+                chunkDocs.chunked(25).forEach { group ->
+                    val chunkBatch = db.batch()
+                    group.forEach { chunkBatch.delete(it.reference) }
+                    chunkBatch.commit().await()
+                }
+            }
+
+            val batch = db.batch()
             batch.delete(fileRef)
 
             if (wasActive) {
@@ -490,6 +536,10 @@ class FirestoreHostRepository(
 
     companion object {
         const val CONFIG_DOC_ID = "main"
+        const val MAX_UPLOAD_BYTES = 10L * 1024L * 1024L
+        private const val INLINE_CIPHER_MAX_CHARS = 700_000
+        private const val CHUNK_SIZE_CHARS = 500_000
+        private const val CHUNKED_MARKER = "CHUNKED"
         private val ID_REGEX = Regex("^[a-zA-Z0-9_\\-]+$")
         private val COUPON_REGEX = Regex("^[A-Z0-9\\-]{3,40}$")
     }

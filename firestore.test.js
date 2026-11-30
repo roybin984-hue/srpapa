@@ -148,6 +148,29 @@ test("Owner can create, update, list, and delete HostedFile; invalid sizes/hashe
     })
   );
 
+  // Support 5 MB+ (e.g. 6 MB) chunked hosted files cleanly, reject >10 MB
+  await assertSucceeds(
+    filesCol.doc("file_6mb").set({
+      ...buildValidHostedFile(ALICE_UID, created),
+      sizeBytes: 6 * 1024 * 1024,
+      encryptedPayload: "CHUNKED",
+    })
+  );
+  await assertSucceeds(
+    filesCol.doc("file_6mb").collection("chunks").doc("chunk_0000").set({
+      userId: ALICE_UID,
+      fileId: "file_6mb",
+      chunkIndex: 0,
+      data: "ZW5jcnlwdGVkX2NodW5r",
+    })
+  );
+  await assertFails(
+    filesCol.doc("file_too_big").set({
+      ...buildValidHostedFile(ALICE_UID, created),
+      sizeBytes: 11 * 1024 * 1024,
+    })
+  );
+
   await assertSucceeds(filesCol.doc("file_1").delete());
 });
 

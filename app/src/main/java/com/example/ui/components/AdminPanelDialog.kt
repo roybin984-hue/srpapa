@@ -220,19 +220,25 @@ fun AdminPanelDialog(
                                     Text("Upload File", maxLines = 1)
                                 }
 
-                                OutlinedButton(
-                                    onClick = { showCreateScriptDialog = true },
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(48.dp)
-                                        .testTag("admin_create_script_button"),
-                                    border = BorderStroke(1.dp, CyanSecondary)
-                                ) {
-                                    Icon(Icons.Filled.Add, contentDescription = null, tint = CyanSecondary, modifier = Modifier.size(18.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("New Script", color = CyanSecondary, maxLines = 1)
+                                    OutlinedButton(
+                                        onClick = { showCreateScriptDialog = true },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .testTag("admin_create_script_button"),
+                                        border = BorderStroke(1.dp, CyanSecondary)
+                                    ) {
+                                        Icon(Icons.Filled.Add, contentDescription = null, tint = CyanSecondary, modifier = Modifier.size(18.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("New Script", color = CyanSecondary, maxLines = 1)
+                                    }
                                 }
-                            }
+
+                                Text(
+                                    text = "Supports large payloads (5 MB+ up to 10 MB encrypted vault).",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = CyanSecondary
+                                )
 
                             if (hostedFiles.isEmpty()) {
                                 Surface(
@@ -647,8 +653,17 @@ private fun readPickedAdminFile(context: Context, uri: Uri): Triple<String, Stri
             }
         }
         val mime = cr.getType(uri) ?: "application/octet-stream"
-        val bytes = cr.openInputStream(uri)?.use { it.readBytes() } ?: return null
-        Triple(displayName, mime, bytes)
+        val maxRead = 10 * 1024 * 1024 + 1
+        val out = java.io.ByteArrayOutputStream()
+        cr.openInputStream(uri)?.use { input ->
+            val buf = ByteArray(16 * 1024)
+            while (out.size() < maxRead) {
+                val read = input.read(buf, 0, minOf(buf.size, maxRead - out.size()))
+                if (read <= 0) break
+                out.write(buf, 0, read)
+            }
+        } ?: return null
+        Triple(displayName, mime, out.toByteArray())
     } catch (_: Exception) {
         null
     }
