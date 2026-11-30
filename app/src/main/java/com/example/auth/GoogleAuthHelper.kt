@@ -1,14 +1,15 @@
 package com.example.auth
 
+import android.annotation.SuppressLint
 import android.content.Context
 import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
-import com.example.R
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.Companion.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.CoroutineScope
@@ -17,9 +18,10 @@ import kotlinx.coroutines.tasks.await
 
 /**
  * Silent background credential check only. Never shows any sign-up or login screen.
- * If an authorized Google session is already available on the device, seamlessly upgrades
- * the host engine to Firebase Firestore real-time sync; otherwise runs cleanly in Guest Mode.
+ * Resolves default_web_client_id dynamically so CI/GitHub builds succeed cleanly even
+ * when app/google-services.json is omitted from source control.
  */
+@SuppressLint("DiscouragedApi")
 fun attemptAutoSignIn(
     context: Context,
     credentialManager: CredentialManager,
@@ -27,13 +29,25 @@ fun attemptAutoSignIn(
     onUnauthenticated: () -> Unit,
     scope: CoroutineScope
 ) {
+    if (FirebaseApp.getApps(context).isEmpty()) {
+        onUnauthenticated()
+        return
+    }
     if (Firebase.auth.currentUser != null) {
         onAuthSuccess()
         return
     }
     val clientId = try {
-        context.getString(R.string.default_web_client_id)
+        val resId = context.resources.getIdentifier(
+            "default_web_client_id",
+            "string",
+            context.packageName
+        )
+        if (resId != 0) context.getString(resId) else ""
     } catch (_: Exception) {
+        ""
+    }
+    if (clientId.isBlank()) {
         onUnauthenticated()
         return
     }

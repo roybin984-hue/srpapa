@@ -61,6 +61,7 @@ import com.example.ui.screens.TerminalScreen
 import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.SRTermHostTheme
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
 
@@ -81,18 +82,26 @@ fun HostRoot() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
-    var firebaseUser by remember { mutableStateOf(Firebase.auth.currentUser) }
+    val hasFirebase = remember(context) { FirebaseApp.getApps(context).isNotEmpty() }
+    var firebaseUser by remember {
+        mutableStateOf(if (hasFirebase) Firebase.auth.currentUser else null)
+    }
 
-    DisposableEffect(Unit) {
-        val listener = FirebaseAuth.AuthStateListener { auth ->
-            firebaseUser = auth.currentUser
+    DisposableEffect(hasFirebase) {
+        if (!hasFirebase) {
+            onDispose { }
+        } else {
+            val listener = FirebaseAuth.AuthStateListener { auth ->
+                firebaseUser = auth.currentUser
+            }
+            Firebase.auth.addAuthStateListener(listener)
+            onDispose { Firebase.auth.removeAuthStateListener(listener) }
         }
-        Firebase.auth.addAuthStateListener(listener)
-        onDispose { Firebase.auth.removeAuthStateListener(listener) }
     }
 
     // Silent Credential Manager check only (no sign-up or login UI ever shown)
-    LaunchedEffect(Unit) {
+    LaunchedEffect(hasFirebase) {
+        if (!hasFirebase) return@LaunchedEffect
         attemptAutoSignIn(
             context = context,
             credentialManager = credentialManager,
