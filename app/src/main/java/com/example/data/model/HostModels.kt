@@ -113,3 +113,42 @@ sealed interface UiState<out T> {
     data class Success<T>(val data: T) : UiState<T>
     data class Error(val message: String) : UiState<Nothing>
 }
+
+@Keep
+data class AdminPayloadPolicy(
+    val allowUserStart: Boolean = true,
+    val allowUserStop: Boolean = true,
+    val allowUserRestart: Boolean = true,
+    val allowUserShell: Boolean = true,
+    val allowUserOverlay: Boolean = true,
+    val allowUserRedeem: Boolean = true,
+    val autoExtractZip: Boolean = true,
+    val autoInstallPackages: Boolean = true,
+    val autoStartCycle: Boolean = true,
+    val lockDeleteProtection: Boolean = true,
+    val customStartupNote: String = ""
+)
+
+data class SandboxFileEntry(
+    val relativePath: String,
+    val sizeBytes: Long,
+    val isDirectory: Boolean
+)
+
+data class SandboxInventory(
+    val fileId: String,
+    val sourceFileName: String,
+    val isZip: Boolean,
+    val workspacePath: String,
+    val entryPoint: String?,
+    val extractedCount: Int,
+    val files: List<SandboxFileEntry>,
+    val previewSnippet: String
+)
+
+data class AdminChatMessage(
+    val id: String,
+    val isUser: Boolean,
+    val text: String,
+    val isError: Boolean = false
+)

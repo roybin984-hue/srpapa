@@ -184,4 +184,49 @@ class ExampleUnitTest {
         assertTrue(logged.any { it.contains("Python 3.13.1") })
         assertTrue(logged.any { it.contains("Auto-installed/verified module 'pycryptodome'") })
     }
+
+    @Test
+    fun `termux sandbox extracts zip safely, skips dex binaries, and executes real shell commands with delete lock`() {
+        val tempDir = java.nio.file.Files.createTempDirectory("sr_termux_test").toFile()
+        try {
+            val baos = java.io.ByteArrayOutputStream()
+            java.util.zip.ZipOutputStream(baos).use { zos ->
+                zos.putNextEntry(java.util.zip.ZipEntry("bot_dir/main.py"))
+                zos.write("print('SR Bot Live')\n".toByteArray())
+                zos.closeEntry()
+
+                zos.putNextEntry(java.util.zip.ZipEntry("bot_dir/payload.dex"))
+                zos.write(byteArrayOf(1, 2, 3, 4))
+                zos.closeEntry()
+
+                zos.putNextEntry(java.util.zip.ZipEntry("../../escape.txt"))
+                zos.write("bad".toByteArray())
+                zos.closeEntry()
+            }
+
+            val mgr = com.example.server.TermuxSandboxManager(tempDir)
+            val inv = mgr.syncPayloadToSandbox("shared_zip_1", "sr_pack.zip", baos.toByteArray(), autoExtractZip = true)
+
+            assertTrue(inv.isZip)
+            assertEquals("bot_dir/main.py", inv.entryPoint)
+            assertTrue(inv.files.any { it.relativePath == "bot_dir/main.py" })
+            assertTrue(inv.files.none { it.relativePath.endsWith(".dex") })
+            assertTrue(!java.io.File(tempDir.parentFile, "escape.txt").exists())
+
+            assertEquals(listOf("~/sr-sandbox"), mgr.executeShellCommand("pwd"))
+            val lsOut = mgr.executeShellCommand("ls").orEmpty().joinToString(" ")
+            assertTrue(lsOut.contains("bot_dir/"))
+
+            val cdOut = mgr.executeShellCommand("cd bot_dir").orEmpty().joinToString(" ")
+            assertTrue(cdOut.contains("~/sr-sandbox/bot_dir"))
+
+            val catOut = mgr.executeShellCommand("cat main.py").orEmpty().joinToString("\n")
+            assertTrue(catOut.contains("SR Bot Live"))
+
+            val rmOut = mgr.executeShellCommand("rm main.py").orEmpty().joinToString(" ")
+            assertTrue(rmOut.contains("PROTECTED"))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }

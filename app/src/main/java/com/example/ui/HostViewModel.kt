@@ -2,6 +2,9 @@ package com.example.ui
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.ai.AdminAiAssistant
+import com.example.data.model.AdminChatMessage
+import com.example.data.model.AdminPayloadPolicy
 import com.example.data.model.BootstrapPackage
 import com.example.data.model.ConsoleLine
 import com.example.data.model.CouponCode
@@ -10,7 +13,9 @@ import com.example.data.model.HostedFile
 import com.example.data.model.LogLevel
 import com.example.data.model.LogSource
 import com.example.data.model.ProbeResult
+import com.example.data.model.SandboxInventory
 import com.example.data.model.UiState
+import com.example.data.repository.AdminPolicyStore
 import com.example.data.repository.GuestHostDataStore
 import com.example.data.repository.HostDataStore
 import com.example.security.CryptoVaultManager
@@ -18,6 +23,7 @@ import com.example.server.LocalHostServer
 import com.example.server.MountedPayload
 import com.example.server.ParsedRunnerPlan
 import com.example.server.TermuxAutoBootstrapper
+import com.example.server.TermuxSandboxManager
 import com.example.server.TermuxScriptRunner
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.Dispatchers
@@ -45,13 +51,38 @@ class HostViewModel(
     private val dataStore: HostDataStore,
     private val vault: CryptoVaultManager,
     private val bootstrapper: TermuxAutoBootstrapper,
-    private val currentUserId: String
+    private val sandboxManager: TermuxSandboxManager,
+    private val policyStore: AdminPolicyStore,
+    private val currentUserId: String,
+    private val aiAssistant: AdminAiAssistant = AdminAiAssistant()
 ) : ViewModel() {
 
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
     private val secureRandom = SecureRandom()
 
     val isCloudSynced: Boolean = !dataStore.isGuestMode
+
+    val adminPolicy: StateFlow<AdminPayloadPolicy> = policyStore.policy
+
+    private val _sandboxInventory = MutableStateFlow<SandboxInventory?>(null)
+    val sandboxInventory: StateFlow<SandboxInventory?> = _sandboxInventory.asStateFlow()
+
+    private val _adminChatMessages = MutableStateFlow(
+        listOf(
+            AdminChatMessage(
+                id = "ai_welcome",
+                isUser = false,
+                text = "SR Admin AI ready. Ask me to inspect the uploaded ZIP/script preview or tap 'AI Auto-Check & Apply' to configure locks & auto-cycle automatically."
+            )
+        )
+    )
+    val adminChatMessages: StateFlow<List<AdminChatMessage>> = _adminChatMessages.asStateFlow()
+
+    private val _adminAiBusy = MutableStateFlow(false)
+    val adminAiBusy: StateFlow<Boolean> = _adminAiBusy.asStateFlow()
+
+    private val _adminAiError = MutableStateFlow<String?>(null)
+    val adminAiError: StateFlow<String?> = _adminAiError.asStateFlow()
 
     private val _consoleLines = MutableStateFlow<List<ConsoleLine>>(emptyList())
     val consoleLines: StateFlow<List<ConsoleLine>> = _consoleLines.asStateFlow()
@@ -233,7 +264,7 @@ class HostViewModel(
             while (isActive) {
                 delay(4000L)
                 val cfg = (configState.value as? UiState.Success)?.data ?: continue
-                if (userStoppedManually || cfg.vaultLocked) {
+                if (userStoppedManually || cfg.vaultLocked || cfg.maintenanceMode) {
                     cycleTicks = 0
                     continue
                 }
@@ -325,18 +356,22 @@ class HostViewModel(
                 if (activeFile != null && activeFile.id != lastNotifiedFileId && !cfg.vaultLocked) {
                     lastNotifiedFileId = activeFile.id
                     _pendingRunnerPlan.value = null
-                    if (cfg.hostRunning) {
+                    syncFileIntoSandbox(activeFile)
+                    if (cfg.hostRunning && !cfg.maintenanceMode) {
                         triggerAutoCycle(activeFile)
                     } else {
+                        val zipInfo = _sandboxInventory.value?.let { inv ->
+                            if (inv.isZip) " (${inv.extractedCount} extracted in ~/sr-sandbox)" else ""
+                        }.orEmpty()
                         appendLocalConsole(
                             LogLevel.SUCCESS,
                             LogSource.VAULT,
-                            "Encrypted payload ready: '${activeFile.fileName}' (${activeFile.sizeBytes} B) — Tap START for auto-cycle."
+                            "Encrypted payload ready: '${activeFile.fileName}' (${activeFile.sizeBytes} B)$zipInfo — Tap START."
                         )
                     }
                 }
 
-                if (cfg.vaultLocked || !cfg.onlineConnected || !cfg.hostRunning) {
+                if (cfg.vaultLocked || cfg.maintenanceMode || !cfg.onlineConnected || !cfg.hostRunning) {
                     if (localServer.isRunning) {
                         localServer.stop()
                     }
@@ -367,6 +402,38 @@ class HostViewModel(
         }
     }
 
+    private suspend fun syncFileIntoSandbox(file: HostedFile): SandboxInventory? {
+        return try {
+            val cipherText = dataStore.resolveCloudCiphertext(file)
+            val plainBytes = withContext(Dispatchers.Default) {
+                vault.openInMemory(
+                    uid = currentUserId,
+                    fileId = file.id,
+                    cloudCipherBase64 = cipherText,
+                    cloudIvBase64 = file.encryptionIv
+                )
+            }
+            try {
+                val inventory = withContext(Dispatchers.IO) {
+                    sandboxManager.syncPayloadToSandbox(
+                        fileId = file.id,
+                        fileName = file.fileName,
+                        plainBytes = plainBytes,
+                        autoExtractZip = adminPolicy.value.autoExtractZip
+                    )
+                }
+                _sandboxInventory.value = inventory
+                inventory
+            } finally {
+                vault.wipeSensitiveMemory(plainBytes)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private suspend fun mountAndStartServer(cfg: HostConfig, file: HostedFile) {
         try {
             val cipherText = dataStore.resolveCloudCiphertext(file)
@@ -378,6 +445,15 @@ class HostViewModel(
                     cloudIvBase64 = file.encryptionIv
                 )
             }
+            val inventory = withContext(Dispatchers.IO) {
+                sandboxManager.syncPayloadToSandbox(
+                    fileId = file.id,
+                    fileName = file.fileName,
+                    plainBytes = plainBytes,
+                    autoExtractZip = adminPolicy.value.autoExtractZip
+                )
+            }
+            _sandboxInventory.value = inventory
             localServer.mountPayload(
                 MountedPayload(
                     fileId = file.id,
@@ -390,6 +466,9 @@ class HostViewModel(
             if (!localServer.isRunning) {
                 val port = localServer.start(cfg.hostPort.toInt())
                 _boundPort.value = port
+                _serverActive.value = true
+            } else {
+                _boundPort.value = localServer.boundPort
                 _serverActive.value = true
             }
         } catch (e: CancellationException) {
@@ -415,12 +494,33 @@ class HostViewModel(
             return
         }
 
+        val inventory = withContext(Dispatchers.IO) {
+            sandboxManager.syncPayloadToSandbox(
+                fileId = file.id,
+                fileName = file.fileName,
+                plainBytes = bytes,
+                autoExtractZip = adminPolicy.value.autoExtractZip
+            )
+        }
+        _sandboxInventory.value = inventory
+        if (inventory.isZip && adminPolicy.value.autoExtractZip) {
+            appendLocalConsole(
+                LogLevel.SUCCESS,
+                LogSource.VAULT,
+                "Auto-extracted ${inventory.extractedCount} safe files into ${inventory.workspacePath} (delete-protected)."
+            )
+        }
+
         val plan = TermuxScriptRunner.analyzeFileForRunner(file.fileName, bytes)
         vault.wipeSensitiveMemory(bytes)
         _pendingRunnerPlan.value = null
         TermuxScriptRunner.runAutoCycle(
             plan = plan,
-            onAutoInstallModule = { mod -> bootstrapper.installExtraModule(mod) }
+            onAutoInstallModule = { mod ->
+                if (adminPolicy.value.autoInstallPackages) {
+                    bootstrapper.installExtraModule(mod)
+                }
+            }
         ) { level, source, msg ->
             appendLocalConsole(level, source, msg)
         }
@@ -470,50 +570,23 @@ class HostViewModel(
 
     fun runActiveFile() {
         val cfg = currentConfig()
-        if (cfg.vaultLocked) {
-            _actionBanner.value = "Vault is locked. Unlock first."
+        if (cfg.maintenanceMode) {
+            blockForMaintenance("Run")
             return
         }
-        if (cfg.credits <= 0L && !runCreditCharged) {
-            appendLocalConsole(
-                LogLevel.WARN,
-                LogSource.TERM,
-                "0 Credits left (1 Credit = 1 Run). Please redeem a coupon code."
-            )
-            _actionBanner.value = "0 credits left. Redeem a coupon code."
-            _showRedeemDialog.value = true
+        if (!adminPolicy.value.allowUserStart) {
+            blockForPolicy("START is locked by Admin policy.")
             return
         }
-        val target = currentFiles().firstOrNull { it.id == cfg.activeFileId }
-            ?: currentFiles().firstOrNull { it.active }
-            ?: currentFiles().firstOrNull()
-
-        if (target == null) {
-            appendLocalConsole(
-                LogLevel.WARN,
-                LogSource.CLOUD,
-                "No payload active. Waiting for online sync..."
-            )
-            _actionBanner.value = "Waiting for online payload."
-            return
-        }
-
-        userStoppedManually = false
-        viewModelScope.launch {
-            if (!ensureAndDeductRunCredit()) return@launch
-            if (cfg.activeFileId != target.id) {
-                dataStore.updateConfigFields(activeFileId = target.id)
-            }
-            triggerAutoCycle(target)
-            dataStore.updateConfigFields(
-                onlineConnected = true,
-                hostRunning = true,
-                autoInstalled = true
-            )
-        }
+        startHost()
     }
 
     fun selectRunnerMenuOption(optionNumber: String) {
+        val cfg = currentConfig()
+        if (cfg.maintenanceMode) {
+            blockForMaintenance("Option selection")
+            return
+        }
         val plan = _pendingRunnerPlan.value ?: return
         val chosen = plan.menuOptions.firstOrNull { it.number == optionNumber.trim() }
             ?: run {
@@ -545,6 +618,10 @@ class HostViewModel(
     }
 
     fun toggleKeepAlive24x7(enabled: Boolean) {
+        if (currentConfig().maintenanceMode) {
+            blockForMaintenance("24/7 Guard")
+            return
+        }
         _keepAlive24x7.value = enabled
         val msg = if (enabled) {
             "24/7 AI Auto-Guard & WakeLock ENABLED."
@@ -555,6 +632,10 @@ class HostViewModel(
     }
 
     fun toggleOverlayEnabled(enabled: Boolean) {
+        if (currentConfig().maintenanceMode) {
+            blockForMaintenance("Overlay")
+            return
+        }
         _overlayEnabled.value = enabled
         val msg = if (enabled) {
             "Floating Mini-Overlay ENABLED (Zero overlay permission needed)."
@@ -566,6 +647,15 @@ class HostViewModel(
     }
 
     fun requestMiniOverlay() {
+        val cfg = currentConfig()
+        if (cfg.maintenanceMode) {
+            blockForMaintenance("Floating HUD")
+            return
+        }
+        if (!adminPolicy.value.allowUserOverlay) {
+            blockForPolicy("HUD Overlay locked by Admin policy.")
+            return
+        }
         _pipTriggerCount.value = _pipTriggerCount.value + 1
     }
 
@@ -576,6 +666,14 @@ class HostViewModel(
 
     fun startHost() {
         val cfg = currentConfig()
+        if (cfg.maintenanceMode) {
+            blockForMaintenance("START")
+            return
+        }
+        if (!adminPolicy.value.allowUserStart) {
+            blockForPolicy("START is locked by Admin policy.")
+            return
+        }
         if (cfg.vaultLocked) {
             _actionBanner.value = "Vault is locked. Unlock before starting host."
             appendLocalConsole(LogLevel.SEC, LogSource.VAULT, "Start blocked: vault is locked.")
@@ -583,19 +681,36 @@ class HostViewModel(
         }
         userStoppedManually = false
         viewModelScope.launch {
-            if (!cfg.hostRunning && !ensureAndDeductRunCredit()) {
+            dataStore.ensureDefaultConfig()
+            val refreshedCfg = currentConfig()
+            if (!refreshedCfg.hostRunning && !ensureAndDeductRunCredit()) {
                 return@launch
             }
-            if (!_packages.value.all { it.installed }) {
-                runAutoBootstrap(forceReinstall = false)
+
+            appendLocalConsole(LogLevel.INFO, LogSource.HOST, "Starting SR TermHost sandbox on port ${refreshedCfg.hostPort}...")
+            if (adminPolicy.value.autoInstallPackages && !_packages.value.all { it.installed }) {
+                val pkgs = bootstrapper.runAutoInstall(LOCKED_OPERATOR, forceReinstall = false) { level, source, msg ->
+                    appendLocalConsole(level, source, msg)
+                }
+                _packages.value = pkgs
             }
-            val activeFile = currentFiles().firstOrNull { it.id == cfg.activeFileId }
+
+            val activeFile = currentFiles().firstOrNull { it.id == refreshedCfg.activeFileId }
                 ?: currentFiles().firstOrNull { it.active }
                 ?: currentFiles().firstOrNull()
 
             if (activeFile != null) {
                 lastNotifiedFileId = activeFile.id
-                triggerAutoCycle(activeFile)
+                hadMountedPayload = true
+                mountAndStartServer(refreshedCfg.copy(onlineConnected = true, hostRunning = true), activeFile)
+                lastMountedSignature = "${activeFile.id}:${activeFile.sha256Hash}:${refreshedCfg.hostPort}"
+                if (adminPolicy.value.autoStartCycle) {
+                    triggerAutoCycle(activeFile)
+                }
+            } else {
+                val port = if (localServer.isRunning) localServer.boundPort else localServer.start(refreshedCfg.hostPort.toInt())
+                _boundPort.value = port
+                _serverActive.value = true
             }
 
             val res = dataStore.updateConfigFields(
@@ -603,14 +718,39 @@ class HostViewModel(
                 hostRunning = true,
                 autoInstalled = true
             )
-            if (res.isSuccess) {
-                appendLocalConsole(LogLevel.SUCCESS, LogSource.HOST, "24/7 Auto-Cycle started (AI Guard ON) by SR.")
-                dataStore.appendLog(LogLevel.SUCCESS, LogSource.HOST, "Auto-cycle daemon started.")
+            if (res.isFailure) {
+                appendLocalConsole(
+                    LogLevel.WARN,
+                    LogSource.CLOUD,
+                    "Cloud state sync note: ${res.exceptionOrNull()?.localizedMessage ?: "local runtime active"}"
+                )
             }
+            val livePort = _boundPort.value.takeIf { it > 0 } ?: localServer.boundPort.takeIf { it > 0 } ?: refreshedCfg.hostPort.toInt()
+            _boundPort.value = livePort
+            _serverActive.value = true
+            appendLocalConsole(
+                LogLevel.SUCCESS,
+                LogSource.HOST,
+                "[STARTED] ● LIVE on 127.0.0.1:$livePort — 24/7 Auto-Cycle & AI Guard ON."
+            )
+            adminPolicy.value.customStartupNote.takeIf { it.isNotBlank() }?.let { note ->
+                appendLocalConsole(LogLevel.INFO, LogSource.TERM, "[SR-NOTE] $note")
+            }
+            _actionBanner.value = "Started & LIVE on port $livePort"
+            dataStore.appendLog(LogLevel.SUCCESS, LogSource.HOST, "Auto-cycle daemon started on port $livePort.")
         }
     }
 
     fun stopHost() {
+        val cfg = currentConfig()
+        if (cfg.maintenanceMode) {
+            blockForMaintenance("STOP")
+            return
+        }
+        if (!adminPolicy.value.allowUserStop) {
+            blockForPolicy("STOP is locked by Admin policy (24/7 protected).")
+            return
+        }
         userStoppedManually = true
         runCreditCharged = false
         viewModelScope.launch {
@@ -622,7 +762,8 @@ class HostViewModel(
             _serverActive.value = false
             val res = dataStore.updateConfigFields(hostRunning = false)
             if (res.isSuccess) {
-                appendLocalConsole(LogLevel.WARN, LogSource.HOST, "Host stopped manually by user. Auto-cycle paused.")
+                appendLocalConsole(LogLevel.WARN, LogSource.HOST, "[STOPPED] Host stopped manually by user. Auto-cycle paused.")
+                _actionBanner.value = "Host stopped."
                 dataStore.appendLog(LogLevel.WARN, LogSource.HOST, "Host daemon stopped.")
             }
         }
@@ -630,6 +771,14 @@ class HostViewModel(
 
     fun restartHost() {
         val cfg = currentConfig()
+        if (cfg.maintenanceMode) {
+            blockForMaintenance("RESTART")
+            return
+        }
+        if (!adminPolicy.value.allowUserRestart) {
+            blockForPolicy("RESTART is locked by Admin policy.")
+            return
+        }
         if (cfg.vaultLocked) {
             _actionBanner.value = "Unlock vault first to restart host."
             return
@@ -646,31 +795,47 @@ class HostViewModel(
             _boundPort.value = 0
             _serverActive.value = false
 
-            val pkgs = bootstrapper.runAutoInstall(LOCKED_OPERATOR, forceReinstall = false) { level, source, msg ->
-                appendLocalConsole(level, source, msg)
+            if (adminPolicy.value.autoInstallPackages) {
+                val pkgs = bootstrapper.runAutoInstall(LOCKED_OPERATOR, forceReinstall = false) { level, source, msg ->
+                    appendLocalConsole(level, source, msg)
+                }
+                _packages.value = pkgs
             }
-            _packages.value = pkgs
 
             val activeFile = currentFiles().firstOrNull { it.id == cfg.activeFileId }
                 ?: currentFiles().firstOrNull { it.active }
                 ?: currentFiles().firstOrNull()
 
-            val res = dataStore.updateConfigFields(
+            dataStore.updateConfigFields(
                 onlineConnected = true,
-                hostRunning = true
+                hostRunning = true,
+                autoInstalled = true
             )
-            if (res.isSuccess && activeFile != null) {
+            if (activeFile != null) {
                 lastNotifiedFileId = activeFile.id
                 mountAndStartServer(cfg.copy(onlineConnected = true, hostRunning = true), activeFile)
                 lastMountedSignature = "${activeFile.id}:${activeFile.sha256Hash}:${cfg.hostPort}"
-                triggerAutoCycle(activeFile)
+                if (adminPolicy.value.autoStartCycle) {
+                    triggerAutoCycle(activeFile)
+                }
+            } else {
+                val port = localServer.start(cfg.hostPort.toInt())
+                _boundPort.value = port
+                _serverActive.value = true
             }
+            val livePort = _boundPort.value.takeIf { it > 0 } ?: cfg.hostPort.toInt()
+            appendLocalConsole(LogLevel.SUCCESS, LogSource.HOST, "[RESTARTED] ● LIVE on 127.0.0.1:$livePort")
             dataStore.appendLog(LogLevel.SUCCESS, LogSource.HOST, "Host daemon restarted cleanly.")
-            _actionBanner.value = "Auto-cycle restarted 24/7."
+            _actionBanner.value = "Restarted & LIVE on port $livePort."
         }
     }
 
-    fun lockVault() {
+    fun lockVault(fromAdmin: Boolean = false) {
+        val cfg = currentConfig()
+        if (cfg.maintenanceMode && !fromAdmin) {
+            blockForMaintenance("Vault Lock")
+            return
+        }
         userStoppedManually = true
         runCreditCharged = false
         viewModelScope.launch {
@@ -722,6 +887,10 @@ class HostViewModel(
     }
 
     fun setVaultPin(newPin: String) {
+        if (currentConfig().maintenanceMode) {
+            blockForMaintenance("PIN Update")
+            return
+        }
         try {
             vault.setLockPin(newPin)
             _hasCustomPin.value = true
@@ -733,21 +902,40 @@ class HostViewModel(
     }
 
     fun resetVaultPinToDefault() {
+        if (currentConfig().maintenanceMode) {
+            blockForMaintenance("PIN Reset")
+            return
+        }
         vault.clearCustomPin()
         _hasCustomPin.value = false
         appendLocalConsole(LogLevel.SEC, LogSource.VAULT, "Vault Lock PIN reset to quick-unlock mode.")
         _actionBanner.value = "Vault quick-unlock restored."
     }
 
-    fun toggleMaintenanceMode(enabled: Boolean) {
+    fun adminToggleMaintenanceMode(enabled: Boolean) {
         viewModelScope.launch {
             localServer.maintenanceMode = enabled
-            val res = dataStore.updateConfigFields(maintenanceMode = enabled)
+            if (enabled) {
+                userStoppedManually = true
+                localServer.stop()
+                localServer.wipeMountedPayload()
+                lastMountedSignature = null
+                _boundPort.value = 0
+                _serverActive.value = false
+            }
+            val res = dataStore.updateConfigFields(
+                maintenanceMode = enabled,
+                hostRunning = if (enabled) false else null
+            )
             if (res.isSuccess) {
-                val label = if (enabled) "ENABLED (HTTP 503)" else "DISABLED (Live)"
-                appendLocalConsole(LogLevel.WARN, LogSource.MAINT, "Maintenance mode $label")
-                dataStore.appendLog(LogLevel.WARN, LogSource.MAINT, "Maintenance mode $label")
-                _actionBanner.value = if (enabled) "Maintenance Mode enabled." else "Maintenance Mode disabled."
+                val label = if (enabled) "LOCKED (Admin 1298 Only)" else "DISABLED (Users Active)"
+                appendLocalConsole(LogLevel.WARN, LogSource.MAINT, "Admin Maintenance Mode -> $label")
+                dataStore.appendLog(LogLevel.WARN, LogSource.MAINT, "Admin Maintenance mode $label")
+                _actionBanner.value = if (enabled) {
+                    "Maintenance Mode ON — only Admin (1298) active."
+                } else {
+                    "Maintenance Mode OFF — user controls restored."
+                }
             }
         }
     }
@@ -795,18 +983,140 @@ class HostViewModel(
         }
     }
 
-    // --- Hidden Admin Panel & Coupon/Credit Operations ---
+    // --- Hidden Admin Panel, Preview & Policy, Gemini AI & Coupon Operations ---
 
     fun dismissAdminPanel() {
         _showAdminPanel.value = false
     }
 
     fun openRedeemDialog() {
+        val cfg = currentConfig()
+        if (cfg.maintenanceMode) {
+            blockForMaintenance("Coupon Redeem")
+            return
+        }
+        if (!adminPolicy.value.allowUserRedeem) {
+            blockForPolicy("Coupon Redeem locked by Admin policy.")
+            return
+        }
         _showRedeemDialog.value = true
     }
 
     fun dismissRedeemDialog() {
         _showRedeemDialog.value = false
+    }
+
+    fun updateAdminPolicy(transform: (AdminPayloadPolicy) -> AdminPayloadPolicy) {
+        policyStore.update(transform)
+    }
+
+    fun readSandboxFilePreview(relPath: String): String {
+        return sandboxManager.readFileInWorkspace(relPath) ?: "(unable to read preview)"
+    }
+
+    fun sendAdminAiChat(rawPrompt: String) {
+        val prompt = rawPrompt.trim()
+        if (prompt.isEmpty() || _adminAiBusy.value) return
+        _adminAiError.value = null
+        val userMsg = AdminChatMessage(
+            id = UUID.randomUUID().toString(),
+            isUser = true,
+            text = prompt
+        )
+        val assistantId = UUID.randomUUID().toString()
+        val historySnapshot = _adminChatMessages.value.filterNot { it.isError }
+        _adminChatMessages.value = _adminChatMessages.value + userMsg + AdminChatMessage(
+            id = assistantId,
+            isUser = false,
+            text = "Thinking..."
+        )
+        _adminAiBusy.value = true
+
+        viewModelScope.launch {
+            try {
+                aiAssistant.streamAdminChat(
+                    userPrompt = prompt,
+                    history = historySnapshot,
+                    inventory = _sandboxInventory.value,
+                    currentPolicy = adminPolicy.value,
+                    maintenanceMode = currentConfig().maintenanceMode
+                ).collect { state ->
+                    when (state) {
+                        UiState.Loading -> Unit
+                        is UiState.Success -> {
+                            replaceChatMessage(assistantId, state.data, isError = false)
+                        }
+                        is UiState.Error -> {
+                            _adminAiError.value = state.message
+                            replaceChatMessage(assistantId, "AI Error: ${state.message}", isError = true)
+                        }
+                    }
+                }
+            } finally {
+                _adminAiBusy.value = false
+            }
+        }
+    }
+
+    fun applyAiAutoConfig(rawInstruction: String) {
+        val instruction = rawInstruction.trim().ifEmpty {
+            "Check uploaded file/ZIP preview, enable safe auto-extract & auto-cycle, keep delete protection locked, and optimize user controls."
+        }
+        if (_adminAiBusy.value) return
+        _adminAiError.value = null
+        _adminAiBusy.value = true
+
+        val cfg = currentConfig()
+        viewModelScope.launch {
+            try {
+                val res = aiAssistant.autoConfigureFromInstruction(
+                    instruction = instruction,
+                    inventory = _sandboxInventory.value,
+                    currentPolicy = adminPolicy.value,
+                    currentMaintenance = cfg.maintenanceMode,
+                    currentMaintenanceMsg = cfg.maintenanceMessage
+                )
+                res.onSuccess { decision ->
+                    policyStore.setPolicy(decision.policy)
+                    localServer.maintenanceMode = decision.maintenanceMode
+                    dataStore.updateConfigFields(
+                        maintenanceMode = decision.maintenanceMode,
+                        maintenanceMessage = decision.maintenanceMessage
+                    )
+                    if (decision.maintenanceMode) {
+                        userStoppedManually = true
+                        localServer.stop()
+                        localServer.wipeMountedPayload()
+                        _boundPort.value = 0
+                        _serverActive.value = false
+                    }
+                    _adminChatMessages.value = _adminChatMessages.value + AdminChatMessage(
+                        id = UUID.randomUUID().toString(),
+                        isUser = false,
+                        text = "[AI AUTO-APPLIED]\n${decision.summary}\nLocks -> START:${decision.policy.allowUserStart}, STOP:${decision.policy.allowUserStop}, RESTART:${decision.policy.allowUserRestart}, SHELL:${decision.policy.allowUserShell}, HUD:${decision.policy.allowUserOverlay}, MAINT:${decision.maintenanceMode}, DELETE_LOCK:ON"
+                    )
+                    appendLocalConsole(LogLevel.SUCCESS, LogSource.TERM, "[AI-ADMIN] ${decision.summary}")
+                    _actionBanner.value = "AI configuration applied."
+                }.onFailure { err ->
+                    val msg = err.localizedMessage ?: "AI auto-configure failed."
+                    _adminAiError.value = msg
+                    _adminChatMessages.value = _adminChatMessages.value + AdminChatMessage(
+                        id = UUID.randomUUID().toString(),
+                        isUser = false,
+                        text = "AI Auto-Config Error: $msg",
+                        isError = true
+                    )
+                }
+            } finally {
+                _adminAiBusy.value = false
+            }
+        }
+    }
+
+    private fun replaceChatMessage(id: String, text: String, isError: Boolean) {
+        _adminChatMessages.value = _adminChatMessages.value.map { msg ->
+            if (msg.id == id) msg.copy(text = text, isError = isError) else msg
+        }
     }
 
     fun uploadHostedFile(fileName: String, mimeType: String, plainBytes: ByteArray) {
@@ -961,14 +1271,29 @@ class HostViewModel(
         val cmd = rawCommand.trim()
         if (cmd.isEmpty()) return
 
-        // Secret admin panel trigger: completely hidden from regular UI & command echo
+        // Secret admin panel trigger: ALWAYS allowed, even during Maintenance Mode
         if (cmd == SECRET_ADMIN_CODE) {
             _showAdminPanel.value = true
-            appendLocalConsole(LogLevel.SEC, LogSource.TERM, "[SEC] Elevated session authorized.")
+            appendLocalConsole(LogLevel.SEC, LogSource.TERM, "[SEC] Admin control center authorized.")
+            viewModelScope.launch {
+                val active = currentFiles().firstOrNull { it.id == currentConfig().activeFileId }
+                    ?: currentFiles().firstOrNull { it.active }
+                    ?: currentFiles().firstOrNull()
+                if (active != null && _sandboxInventory.value?.fileId != active.id) {
+                    syncFileIntoSandbox(active)
+                }
+            }
             return
         }
 
         val cfg = currentConfig()
+
+        // Strict Admin-Only Maintenance Mode: zero user commands or actions execute while locked
+        if (cfg.maintenanceMode) {
+            appendLocalConsole(LogLevel.INFO, LogSource.TERM, "$ $cmd", isPrompt = true)
+            blockForMaintenance("Command")
+            return
+        }
 
         val pending = _pendingRunnerPlan.value
         if (pending != null && cmd.all { it.isDigit() }) {
@@ -981,15 +1306,21 @@ class HostViewModel(
 
         val lower = cmd.lowercase(Locale.US)
         when {
+            lower == "maintenance on" || lower == "maintenance off" || lower.startsWith("maintenance ") -> {
+                appendLocalConsole(LogLevel.SEC, LogSource.MAINT, "[SEC] Maintenance mode can only be controlled by Admin (1298).")
+                return
+            }
             lower == "help" -> {
                 appendLocalConsole(
                     LogLevel.INFO,
                     LogSource.TERM,
-                    "Commands: run | whoami | status | ls | env | credits | redeem <CODE> | overlay | pip | python --version | pip list | pip install <pkg> | pkg update | start | stop | restart | lock | unlock | maintenance on | maintenance off | probe | clear"
+                    "Termux Commands: pwd | ls | ls -la | cd <dir> | tree | cat <file> | head <file> | mkdir <dir> | touch <file> | echo | id | uname -a | which python3 | df | free | python3 <file> | bash <file> | pip list | pip install <pkg> | start | stop | restart | status | credits | redeem <CODE> | overlay | probe | clear"
                 )
+                return
             }
             lower == "whoami" -> {
                 appendLocalConsole(LogLevel.SUCCESS, LogSource.TERM, "SR (Locked Auto-Identity)")
+                return
             }
             lower == "credits" -> {
                 appendLocalConsole(
@@ -997,15 +1328,79 @@ class HostViewModel(
                     LogSource.TERM,
                     "Balance: ${cfg.credits} CR (1 Credit = 1 Run). Type 'redeem <CODE>' or tap CR pill."
                 )
+                return
             }
             lower.startsWith("redeem") -> {
                 val code = cmd.substringAfter("redeem", "").trim()
-                if (code.isEmpty()) {
+                if (!adminPolicy.value.allowUserRedeem) {
+                    blockForPolicy("Coupon Redeem locked by Admin policy.")
+                } else if (code.isEmpty()) {
                     openRedeemDialog()
                 } else {
                     redeemCoupon(code)
                 }
+                return
             }
+            lower == "status" -> {
+                val portText = if (_serverActive.value) "127.0.0.1:${_boundPort.value}" else "stopped"
+                val cwd = sandboxManager.getCurrentPromptDir()
+                appendLocalConsole(
+                    LogLevel.INFO,
+                    LogSource.HOST,
+                    "STATUS=${if (_serverActive.value) "RUNNING" else "IDLE"} ($portText) | CWD=$cwd | CR=${cfg.credits} | FILES=${_sandboxInventory.value?.extractedCount ?: 0}"
+                )
+                return
+            }
+            lower == "clear" -> {
+                _consoleLines.value = emptyList()
+                appendBanner()
+                return
+            }
+            lower == "host start" || lower == "start" || lower == "connect" || lower == "run" -> {
+                startHost()
+                return
+            }
+            lower == "host stop" || lower == "stop" -> {
+                stopHost()
+                return
+            }
+            lower == "host restart" || lower == "restart" -> {
+                restartHost()
+                return
+            }
+            lower == "lock" -> {
+                lockVault()
+                return
+            }
+            lower.startsWith("unlock") -> {
+                val pin = cmd.substringAfter("unlock", "").trim()
+                unlockVault(pin)
+                return
+            }
+            lower == "overlay" || lower == "pip" -> {
+                requestMiniOverlay()
+                return
+            }
+            lower == "overlay on" -> {
+                toggleOverlayEnabled(true)
+                return
+            }
+            lower == "overlay off" -> {
+                toggleOverlayEnabled(false)
+                return
+            }
+            lower == "probe" || lower == "curl" -> {
+                probeLiveHost()
+                return
+            }
+        }
+
+        if (!adminPolicy.value.allowUserShell) {
+            blockForPolicy("Termux shell commands locked by Admin policy.")
+            return
+        }
+
+        when {
             lower == "python" || lower == "python --version" || lower == "python3 --version" || lower == "python versions" -> {
                 appendLocalConsole(
                     LogLevel.SUCCESS,
@@ -1036,81 +1431,59 @@ class HostViewModel(
                     }
                 }
             }
-            lower == "run" -> {
-                runActiveFile()
-            }
-            lower == "clear" -> {
-                _consoleLines.value = emptyList()
-                appendBanner()
-            }
-            lower == "env" -> {
-                appendLocalConsole(LogLevel.INFO, LogSource.TERM, "USER=SR (LOCKED) | NODE=${cfg.nodeName} | CREDITS=${cfg.credits}")
-                appendLocalConsole(LogLevel.INFO, LogSource.TERM, "PYTHON=${bootstrapper.listInstalledPythonVersions().joinToString(",")} | 24x7=${_keepAlive24x7.value}")
-                appendLocalConsole(LogLevel.INFO, LogSource.TERM, "ROUTE=${_selectedRouteLabel.value} | CLOUD_SYNC=$isCloudSynced")
-            }
-            lower == "ls" -> {
-                val active = currentFiles().firstOrNull { it.id == cfg.activeFileId }
-                    ?: currentFiles().firstOrNull { it.active }
-                    ?: currentFiles().firstOrNull()
-                if (active == null) {
-                    appendLocalConsole(LogLevel.WARN, LogSource.CLOUD, "(no active payload)")
-                } else {
-                    appendLocalConsole(
-                        LogLevel.SUCCESS,
-                        LogSource.VAULT,
-                        "-rw------- 1 SR SR ${active.sizeBytes} ${active.fileName}.enc [SEALED]"
-                    )
-                }
-            }
-            lower == "status" -> {
-                val portText = if (_serverActive.value) "127.0.0.1:${_boundPort.value}" else "stopped"
-                appendLocalConsole(
-                    LogLevel.INFO,
-                    LogSource.HOST,
-                    "CR=${cfg.credits} AI_GUARD=${!userStoppedManually} running=${_serverActive.value} ($portText) route=${_selectedRouteLabel.value} locked=${cfg.vaultLocked} maint=${cfg.maintenanceMode}"
-                )
-            }
             lower == "pkg update" || lower == "pkg upgrade" || lower == "auto-setup" -> {
                 runAutoBootstrap(forceReinstall = true)
             }
-            lower == "host start" || lower == "start" || lower == "connect" -> {
-                startHost()
+            lower == "env" -> {
+                appendLocalConsole(LogLevel.INFO, LogSource.TERM, "USER=SR (LOCKED) | HOME=${sandboxManager.getCurrentPromptDir()} | NODE=${cfg.nodeName}")
+                appendLocalConsole(LogLevel.INFO, LogSource.TERM, "PYTHON=${bootstrapper.listInstalledPythonVersions().joinToString(",")} | CREDITS=${cfg.credits}")
+                appendLocalConsole(LogLevel.INFO, LogSource.TERM, "DELETE_PROTECTION=LOCKED | CLOUD_SYNC=$isCloudSynced")
             }
-            lower == "host stop" || lower == "stop" -> {
-                stopHost()
-            }
-            lower == "host restart" || lower == "restart" -> {
-                restartHost()
-            }
-            lower == "lock" -> {
-                lockVault()
-            }
-            lower.startsWith("unlock") -> {
-                val pin = cmd.substringAfter("unlock", "").trim()
-                unlockVault(pin)
-            }
-            lower == "maintenance on" -> {
-                toggleMaintenanceMode(true)
-            }
-            lower == "maintenance off" -> {
-                toggleMaintenanceMode(false)
-            }
-            lower == "overlay" || lower == "pip" -> {
-                requestMiniOverlay()
-            }
-            lower == "overlay on" -> {
-                toggleOverlayEnabled(true)
-            }
-            lower == "overlay off" -> {
-                toggleOverlayEnabled(false)
-            }
-            lower == "probe" || lower == "curl" -> {
-                probeLiveHost()
+            lower.startsWith("python3 ") || lower.startsWith("python ") || lower.startsWith("bash ") || lower.startsWith("sh ") -> {
+                val targetFile = cmd.substringAfter(" ").trim()
+                val scriptContent = sandboxManager.readFileInWorkspace(targetFile)
+                if (scriptContent == null) {
+                    appendLocalConsole(LogLevel.ERROR, LogSource.TERM, "$cmd: No such file in ${sandboxManager.getCurrentPromptDir()}")
+                } else {
+                    viewModelScope.launch {
+                        if (!cfg.hostRunning && !ensureAndDeductRunCredit()) return@launch
+                        val plan = TermuxScriptRunner.analyzeFileForRunner(targetFile, scriptContent.toByteArray(Charsets.UTF_8))
+                        TermuxScriptRunner.runAutoCycle(
+                            plan = plan,
+                            onAutoInstallModule = { mod -> bootstrapper.installExtraModule(mod) }
+                        ) { lvl, src, msg ->
+                            appendLocalConsole(lvl, src, msg)
+                        }
+                    }
+                }
             }
             else -> {
-                appendLocalConsole(LogLevel.WARN, LogSource.TERM, "sh: $cmd: unknown command (type 'help')")
+                val shellOutput = sandboxManager.executeShellCommand(cmd)
+                if (shellOutput != null) {
+                    shellOutput.forEach { line ->
+                        val lvl = if (line.startsWith("[PROTECTED]")) LogLevel.SEC else LogLevel.INFO
+                        appendLocalConsole(lvl, LogSource.TERM, line)
+                    }
+                } else {
+                    appendLocalConsole(LogLevel.WARN, LogSource.TERM, "bash: $cmd: command not found (type 'help')")
+                }
             }
         }
+    }
+
+    private fun blockForMaintenance(actionLabel: String) {
+        val msg = currentConfig().maintenanceMessage.ifBlank { "System under scheduled maintenance by SR" }
+        appendLocalConsole(
+            LogLevel.WARN,
+            LogSource.MAINT,
+            "[MAINT-LOCK] $actionLabel disabled — $msg (Admin command only)."
+        )
+        _actionBanner.value = "Maintenance Mode: Only Admin command works."
+    }
+
+    private fun blockForPolicy(reason: String) {
+        appendLocalConsole(LogLevel.SEC, LogSource.TERM, "[POLICY] $reason")
+        _actionBanner.value = reason
     }
 
     fun clearBanner() {

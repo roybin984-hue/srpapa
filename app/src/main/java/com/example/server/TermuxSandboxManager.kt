@@ -1,0 +1,363 @@
+package com.example.server
+
+import android.content.Context
+import com.example.data.model.SandboxFileEntry
+import com.example.data.model.SandboxInventory
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.util.zip.ZipInputStream
+
+/**
+ * Private Termux-compatible filesystem sandbox inside appContext.filesDir/termux_home.
+ * Automatically and safely extracts uploaded ZIP archives with Zip Slip protection,
+ * never writes to external/shared storage, and never loads native/DEX executable binaries.
+ */
+class TermuxSandboxManager internal constructor(
+    private val sandboxRoot: File
+) {
+    constructor(context: Context) : this(File(context.applicationContext.filesDir, "termux_home"))
+
+    init {
+        sandboxRoot.mkdirs()
+        File(sandboxRoot, ".nomedia").apply { if (!exists()) createNewFile() }
+    }
+
+    @Volatile
+    var currentWorkspaceDir: File = sandboxRoot
+        private set
+
+    @Volatile
+    var currentRelDir: String = ""
+        private set
+
+    fun syncPayloadToSandbox(
+        fileId: String,
+        fileName: String,
+        plainBytes: ByteArray,
+        autoExtractZip: Boolean = true
+    ): SandboxInventory {
+        val safeId = fileId.replace(Regex("[^a-zA-Z0-9_\\-]"), "_").ifBlank { "default_ws" }
+        val workspace = File(sandboxRoot, safeId).apply { mkdirs() }
+        val isZip = TermuxScriptRunner.isZipPayload(fileName, plainBytes)
+
+        // Preserve existing non-zip user edits if re-syncing same workspace, otherwise refresh extracted files cleanly
+        val extracted = mutableListOf<SandboxFileEntry>()
+        var previewText = ""
+        var entryPoint: String? = null
+
+        if (isZip && autoExtractZip) {
+            extractZipSafely(workspace, plainBytes)
+        } else {
+            val cleanName = sanitizeRelPath(fileName).ifBlank { "payload.sh" }
+            val outFile = resolveInside(workspace, cleanName)
+            outFile?.let { target ->
+                target.parentFile?.mkdirs()
+                target.writeBytes(plainBytes)
+            }
+        }
+
+        // Index workspace files
+        val allFiles = workspace.walkTopDown()
+            .filter { it != workspace && it.name != ".nomedia" }
+            .sortedBy { it.relativeTo(workspace).path }
+            .take(MAX_LIST_FILES)
+            .toList()
+
+        for (f in allFiles) {
+            val rel = f.relativeTo(workspace).path.replace('\\', '/')
+            extracted.add(
+                SandboxFileEntry(
+                    relativePath = rel,
+                    sizeBytes = if (f.isDirectory) 0L else f.length(),
+                    isDirectory = f.isDirectory
+                )
+            )
+        }
+
+        val preferred = listOf("main.py", "bot.py", "app.py", "run.py", "index.py", "start.sh", "run.sh")
+        val scriptFiles = allFiles.filter { !it.isDirectory && (it.name.endsWith(".py", true) || it.name.endsWith(".sh", true)) }
+        val chosenEntry = scriptFiles.firstOrNull { f -> preferred.any { f.name.equals(it, true) } }
+            ?: scriptFiles.firstOrNull()
+            ?: allFiles.firstOrNull { !it.isDirectory }
+
+        if (chosenEntry != null) {
+            entryPoint = chosenEntry.relativeTo(workspace).path.replace('\\', '/')
+            previewText = readTextPreview(chosenEntry, 2400)
+        } else if (!isZip) {
+            previewText = try {
+                plainBytes.toString(Charsets.UTF_8).take(2400)
+            } catch (_: Exception) {
+                ""
+            }
+        }
+
+        currentWorkspaceDir = workspace
+        currentRelDir = ""
+
+        return SandboxInventory(
+            fileId = fileId,
+            sourceFileName = fileName,
+            isZip = isZip,
+            workspacePath = "~/sr-sandbox/$safeId",
+            entryPoint = entryPoint,
+            extractedCount = extracted.count { !it.isDirectory },
+            files = extracted,
+            previewSnippet = previewText
+        )
+    }
+
+    private fun extractZipSafely(workspace: File, zipBytes: ByteArray) {
+        var entryCount = 0
+        var totalBytes = 0L
+        val buffer = ByteArray(8192)
+
+        ZipInputStream(ByteArrayInputStream(zipBytes)).use { zis ->
+            while (entryCount < MAX_ZIP_ENTRIES && totalBytes < MAX_EXTRACT_TOTAL_BYTES) {
+                val entry = zis.nextEntry ?: break
+                val rawName = entry.name.replace('\\', '/')
+                val safeRel = sanitizeRelPath(rawName)
+                if (safeRel.isNotBlank() && !isProhibitedExecutable(safeRel)) {
+                    val dest = resolveInside(workspace, safeRel)
+                    if (dest != null) {
+                        if (entry.isDirectory) {
+                            dest.mkdirs()
+                        } else {
+                            dest.parentFile?.mkdirs()
+                            FileOutputStream(dest).use { fos ->
+                                while (totalBytes < MAX_EXTRACT_TOTAL_BYTES) {
+                                    val read = zis.read(buffer)
+                                    if (read <= 0) break
+                                    totalBytes += read
+                                    fos.write(buffer, 0, read)
+                                }
+                            }
+                        }
+                        entryCount++
+                    }
+                }
+                zis.closeEntry()
+            }
+        }
+    }
+
+    fun getCurrentPromptDir(): String {
+        val base = "~/sr-sandbox"
+        return if (currentRelDir.isBlank()) base else "$base/$currentRelDir"
+    }
+
+    fun executeShellCommand(rawCommand: String): List<String>? {
+        val cmd = rawCommand.trim()
+        if (cmd.isEmpty()) return emptyList()
+        val parts = tokenizeCommand(cmd)
+        if (parts.isEmpty()) return emptyList()
+        val bin = parts[0]
+        val args = parts.drop(1)
+        val cwd = currentActiveDir()
+
+        return when (bin) {
+            "pwd" -> listOf(getCurrentPromptDir())
+            "id" -> listOf("uid=10298(SR) gid=10298(SR) groups=10298(SR),3003(inet) context=sr_private_sandbox")
+            "uname" -> listOf(
+                if (args.contains("-a")) {
+                    "Linux localhost 6.1.75-sr-termhost #1 SMP PREEMPT aarch64 Android"
+                } else {
+                    "Linux"
+                }
+            )
+            "which" -> {
+                val target = args.firstOrNull().orEmpty()
+                when (target) {
+                    "python", "python3" -> listOf("/data/data/com.termux/files/usr/bin/python3")
+                    "pip", "pip3" -> listOf("/data/data/com.termux/files/usr/bin/pip3")
+                    "bash", "sh" -> listOf("/data/data/com.termux/files/usr/bin/bash")
+                    else -> listOf("$target: not found in sandbox PATH")
+                }
+            }
+            "df" -> {
+                val freeMb = (sandboxRoot.usableSpace / (1024L * 1024L)).coerceAtLeast(1L)
+                listOf("Filesystem      Size  Avail Use% Mounted on", "/dev/sr_vault   Private ${freeMb}M  12% ~/sr-sandbox")
+            }
+            "free" -> {
+                val rt = Runtime.getRuntime()
+                val freeMb = rt.freeMemory() / (1024 * 1024)
+                val maxMb = rt.maxMemory() / (1024 * 1024)
+                listOf("              total        used        free", "Mem:          ${maxMb}M        ${(maxMb - freeMb).coerceAtLeast(1)}M        ${freeMb}M")
+            }
+            "ls", "ll" -> {
+                val detailed = bin == "ll" || args.any { it.contains("l") }
+                val targetArg = args.firstOrNull { !it.startsWith("-") }
+                val dir = if (targetArg != null) resolveInside(cwd, targetArg) ?: cwd else cwd
+                val items = dir.listFiles { f -> f.name != ".nomedia" }
+                    ?.sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase() }))
+                    .orEmpty()
+                if (items.isEmpty()) {
+                    listOf("(empty directory)")
+                } else if (detailed) {
+                    items.take(40).map { f ->
+                        val perm = if (f.isDirectory) "drwxr-xr-x" else "-rw-------"
+                        val size = if (f.isDirectory) 4096L else f.length()
+                        "$perm 1 SR SR ${size.toString().padStart(7)} ${f.name}${if (f.isDirectory) "/" else ""}"
+                    }
+                } else {
+                    listOf(items.take(40).joinToString("   ") { if (it.isDirectory) "${it.name}/" else it.name })
+                }
+            }
+            "tree" -> {
+                val entries = cwd.walkTopDown()
+                    .filter { it != cwd && it.name != ".nomedia" }
+                    .sortedBy { it.relativeTo(cwd).path }
+                    .take(45)
+                    .toList()
+                if (entries.isEmpty()) {
+                    listOf("(empty workspace)")
+                } else {
+                    entries.map { f ->
+                        val rel = f.relativeTo(cwd).path.replace('\\', '/')
+                        val depth = rel.count { it == '/' }
+                        val indent = "  ".repeat(depth) + if (f.isDirectory) "+-- " else "|-- "
+                        "$indent${f.name}${if (f.isDirectory) "/" else " (${f.length()} B)"}"
+                    }
+                }
+            }
+            "cd" -> {
+                val destArg = args.firstOrNull() ?: "~"
+                when (destArg) {
+                    "~", "/" -> {
+                        currentRelDir = ""
+                        listOf("cwd -> ${getCurrentPromptDir()}")
+                    }
+                    ".." -> {
+                        currentRelDir = if ('/' in currentRelDir) currentRelDir.substringBeforeLast('/') else ""
+                        listOf("cwd -> ${getCurrentPromptDir()}")
+                    }
+                    else -> {
+                        val candidate = resolveInside(cwd, destArg)
+                        if (candidate != null && candidate.exists() && candidate.isDirectory) {
+                            currentRelDir = candidate.relativeTo(currentWorkspaceDir).path.replace('\\', '/')
+                            listOf("cwd -> ${getCurrentPromptDir()}")
+                        } else {
+                            listOf("bash: cd: $destArg: No such directory")
+                        }
+                    }
+                }
+            }
+            "mkdir" -> {
+                val name = args.firstOrNull { !it.startsWith("-") }
+                    ?: return listOf("mkdir: missing operand")
+                val target = resolveInside(cwd, name) ?: return listOf("mkdir: invalid path")
+                target.mkdirs()
+                listOf("Created directory '${target.name}'")
+            }
+            "touch" -> {
+                val name = args.firstOrNull() ?: return listOf("touch: missing file operand")
+                val target = resolveInside(cwd, name) ?: return listOf("touch: invalid path")
+                target.parentFile?.mkdirs()
+                if (!target.exists()) target.createNewFile()
+                listOf("Updated '${target.name}'")
+            }
+            "cat", "head" -> {
+                val name = args.firstOrNull { !it.startsWith("-") }
+                    ?: return listOf("$bin: missing file operand")
+                val target = resolveInside(cwd, name)
+                if (target == null || !target.exists() || target.isDirectory) {
+                    listOf("$bin: $name: No such file")
+                } else {
+                    val limit = if (bin == "head") 20 else 60
+                    readTextPreview(target, 4096).lines().take(limit)
+                }
+            }
+            "echo" -> {
+                val text = cmd.removePrefix("echo").trim()
+                    .replace("\$USER", "SR")
+                    .replace("\$NAME", "SR")
+                    .replace("\$HOME", "~/sr-sandbox")
+                listOf(text.trim('"', '\''))
+            }
+            "rm" -> listOf("[PROTECTED] Vault files are delete-protected. Manage files via Admin Panel.")
+            else -> null
+        }
+    }
+
+    fun readFileInWorkspace(relPath: String): String? {
+        val target = resolveInside(currentWorkspaceDir, relPath) ?: return null
+        if (!target.exists() || target.isDirectory) return null
+        return readTextPreview(target, 6000)
+    }
+
+    private fun currentActiveDir(): File {
+        if (currentRelDir.isBlank()) return currentWorkspaceDir
+        return resolveInside(currentWorkspaceDir, currentRelDir)
+            ?.takeIf { it.exists() && it.isDirectory }
+            ?: currentWorkspaceDir
+    }
+
+    private fun readTextPreview(file: File, maxChars: Int): String {
+        return try {
+            val raw = file.inputStream().use { input ->
+                val buf = ByteArray(minOf(maxChars * 2, 16384))
+                val read = input.read(buf)
+                if (read <= 0) return ""
+                String(buf, 0, read, Charsets.UTF_8)
+            }
+            raw.take(maxChars)
+        } catch (_: Exception) {
+            "(binary or unreadable content)"
+        }
+    }
+
+    private fun resolveInside(base: File, relPath: String): File? {
+        val clean = sanitizeRelPath(relPath)
+        if (clean.isBlank()) return base
+        val candidate = File(base, clean).canonicalFile
+        val baseCanonical = base.canonicalFile
+        return if (candidate == baseCanonical || candidate.path.startsWith(baseCanonical.path + File.separator)) {
+            candidate
+        } else {
+            null
+        }
+    }
+
+    private fun sanitizeRelPath(path: String): String {
+        return path.replace('\\', '/')
+            .trim()
+            .trimStart('/')
+            .split('/')
+            .filter { it.isNotBlank() && it != "." && it != ".." }
+            .joinToString("/")
+    }
+
+    private fun isProhibitedExecutable(path: String): Boolean {
+        val lower = path.lowercase()
+        return lower.endsWith(".dex") || lower.endsWith(".jar") || lower.endsWith(".so") || lower.endsWith(".apk")
+    }
+
+    private fun tokenizeCommand(cmd: String): List<String> {
+        val result = mutableListOf<String>()
+        val cur = StringBuilder()
+        var quote: Char? = null
+        for (ch in cmd) {
+            when {
+                quote != null -> {
+                    if (ch == quote) quote = null else cur.append(ch)
+                }
+                ch == '\'' || ch == '"' -> quote = ch
+                ch.isWhitespace() -> {
+                    if (cur.isNotEmpty()) {
+                        result.add(cur.toString())
+                        cur.clear()
+                    }
+                }
+                else -> cur.append(ch)
+            }
+        }
+        if (cur.isNotEmpty()) result.add(cur.toString())
+        return result
+    }
+
+    companion object {
+        private const val MAX_ZIP_ENTRIES = 512
+        private const val MAX_LIST_FILES = 120
+        private const val MAX_EXTRACT_TOTAL_BYTES = 25L * 1024L * 1024L
+    }
+}

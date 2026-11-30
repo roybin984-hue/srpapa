@@ -47,13 +47,16 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.auth.attemptAutoSignIn
+import com.example.auth.configureAppCheck
 import com.example.data.model.HostConfig
 import com.example.data.model.UiState
+import com.example.data.repository.AdminPolicyStore
 import com.example.data.repository.FirestoreHostDataStore
 import com.example.data.repository.FirestoreHostRepository
 import com.example.data.repository.GuestHostDataStore
 import com.example.security.CryptoVaultManager
 import com.example.server.TermuxAutoBootstrapper
+import com.example.server.TermuxSandboxManager
 import com.example.service.HostForegroundService
 import com.example.ui.HostViewModel
 import com.example.ui.components.AdminPanelDialog
@@ -76,6 +79,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        configureAppCheck(this, intent)
         enableEdgeToEdge()
         isInPipMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             isInPictureInPictureMode
@@ -221,6 +225,8 @@ fun HostAppShell(
                     dataStore = dataStore,
                     vault = vault,
                     bootstrapper = TermuxAutoBootstrapper(app),
+                    sandboxManager = TermuxSandboxManager(app),
+                    policyStore = AdminPolicyStore(app),
                     currentUserId = storeKey
                 )
             }
@@ -229,6 +235,11 @@ fun HostAppShell(
 
     val configState by viewModel.configState.collectAsStateWithLifecycle()
     val filesState by viewModel.filesState.collectAsStateWithLifecycle()
+    val adminPolicy by viewModel.adminPolicy.collectAsStateWithLifecycle()
+    val sandboxInventory by viewModel.sandboxInventory.collectAsStateWithLifecycle()
+    val adminChatMessages by viewModel.adminChatMessages.collectAsStateWithLifecycle()
+    val adminAiBusy by viewModel.adminAiBusy.collectAsStateWithLifecycle()
+    val adminAiError by viewModel.adminAiError.collectAsStateWithLifecycle()
     val consoleLines by viewModel.consoleLines.collectAsStateWithLifecycle()
     val packages by viewModel.packages.collectAsStateWithLifecycle()
     val bootstrapping by viewModel.bootstrapping.collectAsStateWithLifecycle()
@@ -367,7 +378,9 @@ fun HostAppShell(
         ) {
             TerminalScreen(
                 config = config,
+                adminPolicy = adminPolicy,
                 activeFile = activeFile,
+                sandboxInventory = sandboxInventory,
                 consoleLines = consoleLines,
                 packages = packages,
                 bootstrapping = bootstrapping,
@@ -383,9 +396,12 @@ fun HostAppShell(
                 onStartHost = viewModel::startHost,
                 onStopHost = viewModel::stopHost,
                 onRestartHost = viewModel::restartHost,
-                onLockVault = viewModel::lockVault,
-                onToggleMaintenance = viewModel::toggleMaintenanceMode,
-                onOpenSettings = { showSettingsDialog = true },
+                onLockVault = { viewModel.lockVault(fromAdmin = false) },
+                onOpenSettings = {
+                    if (!config.maintenanceMode) {
+                        showSettingsDialog = true
+                    }
+                },
                 onOpenRedeem = viewModel::openRedeemDialog,
                 onOpenMiniOverlay = triggerMiniOverlay,
                 modifier = Modifier
@@ -395,7 +411,7 @@ fun HostAppShell(
         }
     }
 
-    if (showSettingsDialog) {
+    if (showSettingsDialog && !config.maintenanceMode) {
         NodeSettingsDialog(
             config = config,
             packages = packages,
@@ -417,7 +433,7 @@ fun HostAppShell(
         )
     }
 
-    if (showRedeemDialog) {
+    if (showRedeemDialog && !config.maintenanceMode) {
         RedeemCouponDialog(
             currentCredits = config.credits,
             onRedeem = viewModel::redeemCoupon,
@@ -429,17 +445,26 @@ fun HostAppShell(
         val coupons = (couponsState as? UiState.Success)?.data ?: emptyList()
         AdminPanelDialog(
             config = config,
+            adminPolicy = adminPolicy,
+            sandboxInventory = sandboxInventory,
+            adminChatMessages = adminChatMessages,
+            adminAiBusy = adminAiBusy,
+            adminAiError = adminAiError,
             hostedFiles = hostedFiles,
             coupons = coupons,
             isCloudSynced = viewModel.isCloudSynced,
             onUploadFileBytes = viewModel::uploadHostedFile,
             onActivateFile = viewModel::activateExistingFile,
             onDeleteFile = viewModel::deleteHostedFile,
+            onUpdatePolicy = viewModel::updateAdminPolicy,
+            onReadSandboxFile = viewModel::readSandboxFilePreview,
+            onSendAiChat = viewModel::sendAdminAiChat,
+            onAiAutoConfigure = viewModel::applyAiAutoConfig,
             onGenerateCoupon = viewModel::generateCoupon,
             onDeleteCoupon = viewModel::deleteCoupon,
             onAdjustCredits = viewModel::adjustCredits,
-            onToggleMaintenance = viewModel::toggleMaintenanceMode,
-            onLockVault = viewModel::lockVault,
+            onToggleMaintenance = viewModel::adminToggleMaintenanceMode,
+            onLockVault = { viewModel.lockVault(fromAdmin = true) },
             onReinstallPackages = { viewModel.runAutoBootstrap(forceReinstall = true) },
             onDismiss = viewModel::dismissAdminPanel
         )

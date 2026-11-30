@@ -29,7 +29,6 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
@@ -57,6 +56,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -73,11 +73,13 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.example.data.model.AdminPayloadPolicy
 import com.example.data.model.BootstrapPackage
 import com.example.data.model.ConsoleLine
 import com.example.data.model.HostConfig
 import com.example.data.model.HostedFile
 import com.example.data.model.LogLevel
+import com.example.data.model.SandboxInventory
 import com.example.server.ParsedRunnerPlan
 import com.example.ui.components.MaintenanceBanner
 import com.example.ui.components.StatusPill
@@ -105,7 +107,9 @@ import com.example.ui.theme.TextSecondary
 @Composable
 fun TerminalScreen(
     config: HostConfig,
+    adminPolicy: AdminPayloadPolicy,
     activeFile: HostedFile?,
+    sandboxInventory: SandboxInventory?,
     consoleLines: List<ConsoleLine>,
     packages: List<BootstrapPackage>,
     bootstrapping: Boolean,
@@ -122,12 +126,12 @@ fun TerminalScreen(
     onStopHost: () -> Unit,
     onRestartHost: () -> Unit,
     onLockVault: () -> Unit,
-    onToggleMaintenance: (Boolean) -> Unit,
     onOpenSettings: () -> Unit,
     onOpenRedeem: () -> Unit,
     onOpenMiniOverlay: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val isLockedByMaint = config.maintenanceMode
     var commandText by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
 
@@ -239,11 +243,13 @@ fun TerminalScreen(
                         }
                     }
 
-                    // Gold/Amber Node & Security Settings Button
+                    // Gold/Amber Node & Security Settings Button (Disabled in Admin Maintenance Mode)
                     IconButton(
                         onClick = onOpenSettings,
+                        enabled = !isLockedByMaint,
                         modifier = Modifier
                             .size(48.dp)
+                            .alpha(if (isLockedByMaint) 0.35f else 1f)
                             .testTag("term_settings_button")
                     ) {
                         Icon(
@@ -300,8 +306,9 @@ fun TerminalScreen(
                         ) {
                             Text(
                                 text = when {
-                                    config.maintenanceMode -> "MAINT"
+                                    config.maintenanceMode -> "MAINT LOCK"
                                     serverActive && boundPort > 0 -> "LIVE :$boundPort"
+                                    serverActive -> "LIVE"
                                     else -> "IDLE"
                                 },
                                 fontFamily = JetBrainsMonoFontFamily,
@@ -316,23 +323,11 @@ fun TerminalScreen(
                             )
 
                             IconButton(
-                                onClick = { onToggleMaintenance(!config.maintenanceMode) },
-                                modifier = Modifier
-                                    .size(48.dp)
-                                    .testTag("term_maint_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Build,
-                                    contentDescription = "Toggle Maintenance Mode",
-                                    tint = if (config.maintenanceMode) AmberMaint else TextSecondary,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-
-                            IconButton(
                                 onClick = onLockVault,
+                                enabled = !isLockedByMaint,
                                 modifier = Modifier
                                     .size(48.dp)
+                                    .alpha(if (isLockedByMaint) 0.35f else 1f)
                                     .testTag("term_lock_button")
                             ) {
                                 Icon(
@@ -443,7 +438,7 @@ fun TerminalScreen(
                         }
                     }
 
-                    // Subtle bottom status bar inside console showing active payload, clickable credits pill & 24/7 AI guard
+                    // Subtle bottom status bar inside console showing active payload / extracted count, clickable credits pill & HUD
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -456,6 +451,9 @@ fun TerminalScreen(
                             text = buildString {
                                 append(if (isCloudSynced) "CLOUD: " else "SANDBOX: ")
                                 append(activeFile?.fileName ?: "waiting online")
+                                if (sandboxInventory != null && sandboxInventory.isZip) {
+                                    append(" (${sandboxInventory.extractedCount}f)")
+                                }
                             },
                             fontFamily = JetBrainsMonoFontFamily,
                             fontSize = 11.sp,
@@ -465,15 +463,19 @@ fun TerminalScreen(
                             modifier = Modifier.weight(1f)
                         )
 
+                        val canRedeem = !isLockedByMaint && adminPolicy.allowUserRedeem
                         Surface(
                             onClick = onOpenRedeem,
+                            enabled = canRedeem,
                             shape = RoundedCornerShape(50),
                             color = if (config.credits > 0) EmeraldContainer.copy(alpha = 0.75f) else CrimsonContainer.copy(alpha = 0.85f),
                             border = BorderStroke(
                                 1.dp,
                                 if (config.credits > 0) EmeraldPrimary.copy(alpha = 0.85f) else CrimsonLock
                             ),
-                            modifier = Modifier.testTag("redeem_credits_pill")
+                            modifier = Modifier
+                                .alpha(if (canRedeem) 1f else 0.4f)
+                                .testTag("redeem_credits_pill")
                         ) {
                             Text(
                                 text = "${config.credits} CR +",
@@ -485,15 +487,19 @@ fun TerminalScreen(
                             )
                         }
 
+                        val canOverlay = !isLockedByMaint && adminPolicy.allowUserOverlay
                         Surface(
                             onClick = onOpenMiniOverlay,
+                            enabled = canOverlay,
                             shape = RoundedCornerShape(50),
-                            color = if (overlayEnabled) CyanContainer.copy(alpha = 0.85f) else SlateSurface,
+                            color = if (overlayEnabled && canOverlay) CyanContainer.copy(alpha = 0.85f) else SlateSurface,
                             border = BorderStroke(
                                 1.dp,
-                                if (overlayEnabled) CyanSecondary else SlateBorder
+                                if (overlayEnabled && canOverlay) CyanSecondary else SlateBorder
                             ),
-                            modifier = Modifier.testTag("overlay_pip_button")
+                            modifier = Modifier
+                                .alpha(if (canOverlay) 1f else 0.4f)
+                                .testTag("overlay_pip_button")
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
@@ -503,15 +509,15 @@ fun TerminalScreen(
                                 Icon(
                                     imageVector = Icons.Filled.PictureInPictureAlt,
                                     contentDescription = "Launch Floating Mini-Overlay",
-                                    tint = if (overlayEnabled) CyanSecondary else TextSecondary,
+                                    tint = if (overlayEnabled && canOverlay) CyanSecondary else TextSecondary,
                                     modifier = Modifier.size(12.dp)
                                 )
                                 Text(
-                                    text = "HUD",
+                                    text = if (canOverlay) "HUD" else "LOCK",
                                     fontFamily = JetBrainsMonoFontFamily,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 10.sp,
-                                    color = if (overlayEnabled) CyanSecondary else TextSecondary
+                                    color = if (overlayEnabled && canOverlay) CyanSecondary else TextSecondary
                                 )
                             }
                         }
@@ -526,20 +532,26 @@ fun TerminalScreen(
                 }
             }
 
-            // 3. Three Neon Pill Action Buttons Row: START | STOP | RESTART (Exact Screenshot Layout)
+            // 3. Three Neon Pill Action Buttons Row: START (or RUNNING) | STOP | RESTART
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                // START Pill
+                val canStart = !isLockedByMaint && adminPolicy.allowUserStart
                 Button(
                     onClick = onStartHost,
+                    enabled = canStart,
                     shape = RoundedCornerShape(50),
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = EmeraldContainer.copy(alpha = 0.85f),
-                        contentColor = EmeraldPrimary
+                        containerColor = if (serverActive) EmeraldPrimary else EmeraldContainer.copy(alpha = 0.85f),
+                        contentColor = if (serverActive) TerminalBg else EmeraldPrimary,
+                        disabledContainerColor = SlateSurface,
+                        disabledContentColor = TextMuted
                     ),
-                    border = BorderStroke(1.5.dp, EmeraldPrimary),
+                    border = BorderStroke(
+                        if (serverActive) 2.dp else 1.5.dp,
+                        if (canStart) EmeraldPrimary else SlateBorder
+                    ),
                     contentPadding = PaddingValues(horizontal = 8.dp),
                     modifier = Modifier
                         .weight(1f)
@@ -548,12 +560,17 @@ fun TerminalScreen(
                 ) {
                     Icon(
                         imageVector = Icons.Filled.PlayArrow,
-                        contentDescription = "Start",
+                        contentDescription = if (serverActive) "Running" else "Start",
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(4.dp))
                     Text(
-                        text = "START",
+                        text = when {
+                            isLockedByMaint -> "LOCKED"
+                            !adminPolicy.allowUserStart -> "LOCKED"
+                            serverActive -> "RUNNING"
+                            else -> "START"
+                        },
                         fontFamily = SpaceGroteskFontFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = 13.sp,
@@ -561,15 +578,21 @@ fun TerminalScreen(
                     )
                 }
 
-                // STOP Pill
+                val canStop = !isLockedByMaint && adminPolicy.allowUserStop
                 Button(
                     onClick = onStopHost,
+                    enabled = canStop,
                     shape = RoundedCornerShape(50),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = CrimsonContainer.copy(alpha = 0.85f),
-                        contentColor = CrimsonLock
+                        contentColor = CrimsonLock,
+                        disabledContainerColor = SlateSurface,
+                        disabledContentColor = TextMuted
                     ),
-                    border = BorderStroke(1.5.dp, CrimsonLock.copy(alpha = if (serverActive) 1f else 0.55f)),
+                    border = BorderStroke(
+                        1.5.dp,
+                        if (canStop) CrimsonLock.copy(alpha = if (serverActive) 1f else 0.55f) else SlateBorder
+                    ),
                     contentPadding = PaddingValues(horizontal = 8.dp),
                     modifier = Modifier
                         .weight(1f)
@@ -583,7 +606,7 @@ fun TerminalScreen(
                     )
                     Spacer(modifier = Modifier.width(4.dp))
                     Text(
-                        text = "STOP",
+                        text = if (canStop) "STOP" else "LOCKED",
                         fontFamily = SpaceGroteskFontFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = 13.sp,
@@ -591,15 +614,18 @@ fun TerminalScreen(
                     )
                 }
 
-                // RESTART Pill
+                val canRestart = !isLockedByMaint && adminPolicy.allowUserRestart
                 Button(
                     onClick = onRestartHost,
+                    enabled = canRestart,
                     shape = RoundedCornerShape(50),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = CyanContainer.copy(alpha = 0.85f),
-                        contentColor = CyanSecondary
+                        contentColor = CyanSecondary,
+                        disabledContainerColor = SlateSurface,
+                        disabledContentColor = TextMuted
                     ),
-                    border = BorderStroke(1.5.dp, CyanSecondary),
+                    border = BorderStroke(1.5.dp, if (canRestart) CyanSecondary else SlateBorder),
                     contentPadding = PaddingValues(horizontal = 8.dp),
                     modifier = Modifier
                         .weight(1f)
@@ -613,7 +639,7 @@ fun TerminalScreen(
                     )
                     Spacer(modifier = Modifier.width(4.dp))
                     Text(
-                        text = "RESTART",
+                        text = if (canRestart) "RESTART" else "LOCKED",
                         fontFamily = SpaceGroteskFontFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = 13.sp,
@@ -648,10 +674,10 @@ fun TerminalScreen(
                         onValueChange = { commandText = it },
                         placeholder = {
                             Text(
-                                text = if (pendingRunnerPlan != null) {
-                                    "Enter option [1-${pendingRunnerPlan.menuOptions.size}]..."
-                                } else {
-                                    "Enter command..."
+                                text = when {
+                                    isLockedByMaint -> "Maintenance active — admin cmd only..."
+                                    pendingRunnerPlan != null -> "Enter option [1-${pendingRunnerPlan.menuOptions.size}]..."
+                                    else -> "Enter Termux command..."
                                 },
                                 fontFamily = JetBrainsMonoFontFamily,
                                 fontSize = 14.sp,
