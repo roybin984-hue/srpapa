@@ -160,6 +160,11 @@ class HostForegroundService : Service() {
         }
         val pendingIntent = PendingIntent.getActivity(this, 0, openIntent, piFlags)
 
+        val stopIntent = Intent(this, HostForegroundService::class.java).apply {
+            action = ACTION_STOP
+        }
+        val stopPendingIntent = PendingIntent.getService(this, 2409, stopIntent, piFlags)
+
         val statusText = if (maintenance) {
             "Maintenance Mode (HTTP 503) • Operator: SR"
         } else {
@@ -171,6 +176,7 @@ class HostForegroundService : Service() {
             .setContentText(statusText)
             .setSmallIcon(R.drawable.ic_stat_termhost)
             .setContentIntent(pendingIntent)
+            .addAction(0, "STOP", stopPendingIntent)
             .setOngoing(true)
             .setSilent(true)
             .build()

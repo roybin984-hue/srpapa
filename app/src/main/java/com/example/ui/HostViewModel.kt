@@ -80,6 +80,12 @@ class HostViewModel(
     private val _keepAlive24x7 = MutableStateFlow(true)
     val keepAlive24x7: StateFlow<Boolean> = _keepAlive24x7.asStateFlow()
 
+    private val _overlayEnabled = MutableStateFlow(true)
+    val overlayEnabled: StateFlow<Boolean> = _overlayEnabled.asStateFlow()
+
+    private val _pipTriggerCount = MutableStateFlow(0)
+    val pipTriggerCount: StateFlow<Int> = _pipTriggerCount.asStateFlow()
+
     private val _pendingRunnerPlan = MutableStateFlow<ParsedRunnerPlan?>(null)
     val pendingRunnerPlan: StateFlow<ParsedRunnerPlan?> = _pendingRunnerPlan.asStateFlow()
 
@@ -501,6 +507,26 @@ class HostViewModel(
         appendLocalConsole(LogLevel.INFO, LogSource.HOST, msg)
     }
 
+    fun toggleOverlayEnabled(enabled: Boolean) {
+        _overlayEnabled.value = enabled
+        val msg = if (enabled) {
+            "Floating Mini-Overlay ENABLED (Zero overlay permission needed)."
+        } else {
+            "Auto Mini-Overlay disabled (manual launch & 24/7 service active)."
+        }
+        appendLocalConsole(LogLevel.INFO, LogSource.HOST, msg)
+        _actionBanner.value = msg
+    }
+
+    fun requestMiniOverlay() {
+        _pipTriggerCount.value = _pipTriggerCount.value + 1
+    }
+
+    fun notifyOverlayFallback(message: String) {
+        appendLocalConsole(LogLevel.INFO, LogSource.HOST, message)
+        _actionBanner.value = message
+    }
+
     fun startHost() {
         val cfg = currentConfig()
         if (cfg.vaultLocked) {
@@ -896,7 +922,7 @@ class HostViewModel(
                 appendLocalConsole(
                     LogLevel.INFO,
                     LogSource.TERM,
-                    "Commands: run | whoami | status | ls | env | credits | redeem <CODE> | python --version | pip list | pip install <pkg> | pkg update | start | stop | restart | lock | unlock | maintenance on | maintenance off | probe | clear"
+                    "Commands: run | whoami | status | ls | env | credits | redeem <CODE> | overlay | pip | python --version | pip list | pip install <pkg> | pkg update | start | stop | restart | lock | unlock | maintenance on | maintenance off | probe | clear"
                 )
             }
             lower == "whoami" -> {
@@ -1005,6 +1031,15 @@ class HostViewModel(
             }
             lower == "maintenance off" -> {
                 toggleMaintenanceMode(false)
+            }
+            lower == "overlay" || lower == "pip" -> {
+                requestMiniOverlay()
+            }
+            lower == "overlay on" -> {
+                toggleOverlayEnabled(true)
+            }
+            lower == "overlay off" -> {
+                toggleOverlayEnabled(false)
             }
             lower == "probe" || lower == "curl" -> {
                 probeLiveHost()

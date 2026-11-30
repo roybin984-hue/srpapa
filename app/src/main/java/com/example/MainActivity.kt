@@ -1,9 +1,12 @@
 package com.example
 
 import android.Manifest
+import android.app.PictureInPictureParams
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
+import android.util.Rational
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -57,6 +60,7 @@ import com.example.ui.components.AdminPanelDialog
 import com.example.ui.components.NodeSettingsDialog
 import com.example.ui.components.RedeemCouponDialog
 import com.example.ui.components.VaultLockOverlay
+import com.example.ui.screens.PipMiniConsoleScreen
 import com.example.ui.screens.TerminalScreen
 import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.SRTermHostTheme
@@ -66,19 +70,86 @@ import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
 
 class MainActivity : ComponentActivity() {
+
+    private var isInPipMode by mutableStateOf(false)
+    private var allowAutoPip: Boolean = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        isInPipMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            isInPictureInPictureMode
+        } else {
+            false
+        }
         setContent {
             SRTermHostTheme {
-                HostRoot()
+                HostRoot(
+                    isInPipMode = isInPipMode,
+                    onSyncAutoPip = { autoEnter ->
+                        allowAutoPip = autoEnter
+                        syncAutoPipParams(autoEnter)
+                    },
+                    onLaunchMiniOverlay = { enterMiniOverlaySafely() }
+                )
             }
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (allowAutoPip && !isInPipMode && Build.VERSION.SDK_INT in Build.VERSION_CODES.O..Build.VERSION_CODES.R) {
+            enterMiniOverlaySafely()
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        isInPipMode = isInPictureInPictureMode
+    }
+
+    private fun syncAutoPipParams(autoEnter: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+        ) {
+            try {
+                val params = PictureInPictureParams.Builder()
+                    .setAspectRatio(Rational(16, 10))
+                    .setSeamlessResizeEnabled(true)
+                    .setAutoEnterEnabled(autoEnter)
+                    .build()
+                setPictureInPictureParams(params)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun enterMiniOverlaySafely(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return false
+        return try {
+            val builder = PictureInPictureParams.Builder()
+                .setAspectRatio(Rational(16, 10))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                builder.setSeamlessResizeEnabled(true)
+                builder.setAutoEnterEnabled(allowAutoPip)
+            }
+            enterPictureInPictureMode(builder.build())
+        } catch (_: Exception) {
+            false
         }
     }
 }
 
 @Composable
-fun HostRoot() {
+fun HostRoot(
+    isInPipMode: Boolean,
+    onSyncAutoPip: (Boolean) -> Unit,
+    onLaunchMiniOverlay: () -> Boolean
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
@@ -113,12 +184,22 @@ fun HostRoot() {
 
     val activeUid = firebaseUser?.uid
     key(activeUid ?: GuestHostDataStore.GUEST_UID) {
-        HostAppShell(authenticatedUid = activeUid)
+        HostAppShell(
+            authenticatedUid = activeUid,
+            isInPipMode = isInPipMode,
+            onSyncAutoPip = onSyncAutoPip,
+            onLaunchMiniOverlay = onLaunchMiniOverlay
+        )
     }
 }
 
 @Composable
-fun HostAppShell(authenticatedUid: String?) {
+fun HostAppShell(
+    authenticatedUid: String?,
+    isInPipMode: Boolean,
+    onSyncAutoPip: (Boolean) -> Unit,
+    onLaunchMiniOverlay: () -> Boolean
+) {
     val context = LocalContext.current
     val vaultManager = remember(context) { CryptoVaultManager(context) }
     val storeKey = authenticatedUid ?: GuestHostDataStore.GUEST_UID
@@ -156,12 +237,28 @@ fun HostAppShell(authenticatedUid: String?) {
     val actionBanner by viewModel.actionBanner.collectAsStateWithLifecycle()
     val hasCustomPin by viewModel.hasCustomPin.collectAsStateWithLifecycle()
     val keepAlive24x7 by viewModel.keepAlive24x7.collectAsStateWithLifecycle()
+    val overlayEnabled by viewModel.overlayEnabled.collectAsStateWithLifecycle()
+    val pipTriggerCount by viewModel.pipTriggerCount.collectAsStateWithLifecycle()
     val pendingRunnerPlan by viewModel.pendingRunnerPlan.collectAsStateWithLifecycle()
     val couponsState by viewModel.couponsState.collectAsStateWithLifecycle()
     val showAdminPanel by viewModel.showAdminPanel.collectAsStateWithLifecycle()
     val showRedeemDialog by viewModel.showRedeemDialog.collectAsStateWithLifecycle()
 
     var showSettingsDialog by rememberSaveable { mutableStateOf(false) }
+
+    val triggerMiniOverlay: () -> Unit = {
+        if (!onLaunchMiniOverlay()) {
+            viewModel.notifyOverlayFallback(
+                "24/7 background host active cleanly without overlay permission."
+            )
+        }
+    }
+
+    LaunchedEffect(pipTriggerCount) {
+        if (pipTriggerCount > 0) {
+            triggerMiniOverlay()
+        }
+    }
 
     // Optional notification permission on API 33+; if denied, 24/7 ForegroundService still runs cleanly
     var notificationAsked by rememberSaveable { mutableStateOf(false) }
@@ -214,6 +311,10 @@ fun HostAppShell(authenticatedUid: String?) {
         }
     }
 
+    LaunchedEffect(overlayEnabled, serverActive, config?.vaultLocked) {
+        onSyncAutoPip(overlayEnabled && serverActive && config?.vaultLocked != true)
+    }
+
     if (config == null) {
         Box(
             modifier = Modifier.fillMaxSize(),
@@ -232,6 +333,17 @@ fun HostAppShell(authenticatedUid: String?) {
             onUnlock = { pin, resumeHost ->
                 viewModel.unlockVault(pin, autoResumeHost = resumeHost)
             }
+        )
+        return
+    }
+
+    if (isInPipMode) {
+        PipMiniConsoleScreen(
+            config = config,
+            activeFile = activeFile,
+            serverActive = serverActive,
+            boundPort = boundPort,
+            recentLines = consoleLines
         )
         return
     }
@@ -262,6 +374,7 @@ fun HostAppShell(authenticatedUid: String?) {
                 serverActive = serverActive,
                 boundPort = boundPort,
                 keepAlive24x7 = keepAlive24x7,
+                overlayEnabled = overlayEnabled,
                 isCloudSynced = viewModel.isCloudSynced,
                 pendingRunnerPlan = pendingRunnerPlan,
                 onSelectRunnerOption = viewModel::selectRunnerMenuOption,
@@ -274,6 +387,7 @@ fun HostAppShell(authenticatedUid: String?) {
                 onToggleMaintenance = viewModel::toggleMaintenanceMode,
                 onOpenSettings = { showSettingsDialog = true },
                 onOpenRedeem = viewModel::openRedeemDialog,
+                onOpenMiniOverlay = triggerMiniOverlay,
                 modifier = Modifier
                     .fillMaxSize()
                     .widthIn(max = 840.dp)
@@ -287,11 +401,14 @@ fun HostAppShell(authenticatedUid: String?) {
             packages = packages,
             hasCustomPin = hasCustomPin,
             keepAlive24x7 = keepAlive24x7,
+            overlayEnabled = overlayEnabled,
             isCloudSynced = viewModel.isCloudSynced,
             privateVaultPath = vaultManager.getPrivateVaultPathDisplay(),
             sealedCount = vaultManager.listSealedFileCount(),
             onOpenRedeemCoupon = viewModel::openRedeemDialog,
             onToggle24x7 = viewModel::toggleKeepAlive24x7,
+            onToggleOverlay = viewModel::toggleOverlayEnabled,
+            onEnterMiniOverlay = triggerMiniOverlay,
             onSaveSettings = viewModel::updateOperatorAndNodeSettings,
             onSetPin = viewModel::setVaultPin,
             onResetPin = viewModel::resetVaultPinToDefault,

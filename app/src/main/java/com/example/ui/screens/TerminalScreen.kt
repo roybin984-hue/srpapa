@@ -31,6 +31,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Stop
@@ -111,6 +112,7 @@ fun TerminalScreen(
     serverActive: Boolean,
     boundPort: Int,
     keepAlive24x7: Boolean,
+    overlayEnabled: Boolean,
     isCloudSynced: Boolean,
     pendingRunnerPlan: ParsedRunnerPlan?,
     onSelectRunnerOption: (String) -> Unit,
@@ -123,6 +125,7 @@ fun TerminalScreen(
     onToggleMaintenance: (Boolean) -> Unit,
     onOpenSettings: () -> Unit,
     onOpenRedeem: () -> Unit,
+    onOpenMiniOverlay: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var commandText by remember { mutableStateOf("") }
@@ -482,6 +485,37 @@ fun TerminalScreen(
                             )
                         }
 
+                        Surface(
+                            onClick = onOpenMiniOverlay,
+                            shape = RoundedCornerShape(50),
+                            color = if (overlayEnabled) CyanContainer.copy(alpha = 0.85f) else SlateSurface,
+                            border = BorderStroke(
+                                1.dp,
+                                if (overlayEnabled) CyanSecondary else SlateBorder
+                            ),
+                            modifier = Modifier.testTag("overlay_pip_button")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.PictureInPictureAlt,
+                                    contentDescription = "Launch Floating Mini-Overlay",
+                                    tint = if (overlayEnabled) CyanSecondary else TextSecondary,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                                Text(
+                                    text = "HUD",
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 10.sp,
+                                    color = if (overlayEnabled) CyanSecondary else TextSecondary
+                                )
+                            }
+                        }
+
                         Text(
                             text = if (keepAlive24x7) "SR • AI-24/7" else "SR",
                             fontFamily = JetBrainsMonoFontFamily,
@@ -732,5 +766,144 @@ private fun TerminalConsoleRow(line: ConsoleLine) {
             fontFamily = JetBrainsMonoFontFamily,
             style = MaterialTheme.typography.labelSmall
         )
+    }
+}
+
+@Composable
+fun PipMiniConsoleScreen(
+    config: HostConfig,
+    activeFile: HostedFile?,
+    serverActive: Boolean,
+    boundPort: Int,
+    recentLines: List<ConsoleLine>,
+    modifier: Modifier = Modifier
+) {
+    val borderBrush = remember {
+        Brush.verticalGradient(
+            colors = listOf(CyanSecondary, NeonViolet)
+        )
+    }
+    Surface(
+        modifier = modifier.fillMaxSize(),
+        color = TerminalBg,
+        border = BorderStroke(1.5.dp, borderBrush)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(8.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(
+                                when {
+                                    config.maintenanceMode -> AmberMaint
+                                    serverActive -> EmeraldPrimary
+                                    else -> CyanSecondary
+                                }
+                            )
+                    )
+                    Text(
+                        text = "SR TERMHOST",
+                        fontFamily = SpaceGroteskFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 11.sp,
+                        color = TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Text(
+                    text = when {
+                        config.maintenanceMode -> "MAINT"
+                        serverActive && boundPort > 0 -> "LIVE :$boundPort"
+                        else -> "READY"
+                    },
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 10.sp,
+                    color = when {
+                        config.maintenanceMode -> AmberMaint
+                        serverActive -> EmeraldPrimary
+                        else -> CyanSecondary
+                    }
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(SlateSurface, RoundedCornerShape(6.dp))
+                    .padding(horizontal = 6.dp, vertical = 3.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = activeFile?.fileName ?: "waiting online",
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontSize = 9.sp,
+                    color = CyanSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = "${config.credits} CR • AI-24/7",
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 9.sp,
+                    color = EmeraldPrimary
+                )
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                val tail = recentLines.takeLast(3)
+                if (tail.isEmpty()) {
+                    Text(
+                        text = "SR Encrypted Console Active...",
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 9.sp,
+                        color = TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                } else {
+                    tail.forEach { line ->
+                        val color = when (line.level) {
+                            LogLevel.INFO -> CyanSecondary
+                            LogLevel.SUCCESS -> EmeraldPrimary
+                            LogLevel.WARN -> AmberMaint
+                            LogLevel.ERROR, LogLevel.SEC -> CrimsonLock
+                        }
+                        Text(
+                            text = "[${line.source.name}] ${line.message}",
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontSize = 9.sp,
+                            color = color,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
     }
 }

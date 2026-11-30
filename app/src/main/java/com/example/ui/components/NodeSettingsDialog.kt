@@ -20,6 +20,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ConfirmationNumber
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material3.Button
@@ -65,11 +66,14 @@ fun NodeSettingsDialog(
     packages: List<BootstrapPackage>,
     hasCustomPin: Boolean,
     keepAlive24x7: Boolean,
+    overlayEnabled: Boolean,
     isCloudSynced: Boolean,
     privateVaultPath: String,
     sealedCount: Int,
     onOpenRedeemCoupon: () -> Unit,
     onToggle24x7: (Boolean) -> Unit,
+    onToggleOverlay: (Boolean) -> Unit,
+    onEnterMiniOverlay: () -> Unit,
     onSaveSettings: (nodeName: String, maintMessage: String, portText: String) -> Unit,
     onSetPin: (String) -> Unit,
     onResetPin: () -> Unit,
@@ -253,6 +257,80 @@ fun NodeSettingsDialog(
                                     checkedTrackColor = EmeraldPrimary
                                 )
                             )
+                        }
+                    }
+
+                    // Floating Mini-Overlay (Zero Permission Picture-in-Picture)
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = MaterialTheme.shapes.medium,
+                        color = TerminalBg,
+                        border = BorderStroke(1.dp, CyanSecondary.copy(alpha = 0.55f))
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(
+                                        Icons.Filled.PictureInPictureAlt,
+                                        contentDescription = null,
+                                        tint = CyanSecondary
+                                    )
+                                    Column {
+                                        Text(
+                                            "Floating Mini-Overlay",
+                                            style = MaterialTheme.typography.labelLarge
+                                        )
+                                        Text(
+                                            text = "Auto-docks mini console on minimize (Zero overlay permission needed)",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                                Switch(
+                                    checked = overlayEnabled,
+                                    onCheckedChange = onToggleOverlay,
+                                    modifier = Modifier.testTag("floating_overlay_switch"),
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = TerminalBg,
+                                        checkedTrackColor = CyanSecondary
+                                    )
+                                )
+                            }
+
+                            OutlinedButton(
+                                onClick = {
+                                    onDismiss()
+                                    onEnterMiniOverlay()
+                                },
+                                border = BorderStroke(1.dp, CyanSecondary.copy(alpha = 0.75f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("launch_mini_overlay_button")
+                            ) {
+                                Icon(
+                                    Icons.Filled.PictureInPictureAlt,
+                                    contentDescription = null,
+                                    tint = CyanSecondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Launch Mini-Overlay Window", color = CyanSecondary)
+                            }
                         }
                     }
 
