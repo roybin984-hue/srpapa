@@ -12,6 +12,21 @@ data class TermuxMenuOption(
     val label: String
 )
 
+enum class PreviewPromptKind {
+    MENU,
+    IDENTITY,
+    CUSTOM
+}
+
+data class PreviewInteractiveStep(
+    val index: Int,
+    val promptLine: String,
+    val keyword: String,
+    val kind: PreviewPromptKind,
+    val currentLockedValue: String = "",
+    val isLocked: Boolean = false
+)
+
 data class ParsedRunnerPlan(
     val fileName: String,
     val runtimeTag: String,
@@ -385,25 +400,9 @@ object TermuxScriptRunner {
             delay(60)
         }
 
-        val previewEchoes = plan.scriptLines
-            .filter { it.startsWith("echo ") || it.startsWith("print(") }
-            .take(5)
-        for (line in previewEchoes) {
-            val cleaned = line
-                .removePrefix("echo ")
-                .removePrefix("print(")
-                .removeSuffix(")")
-                .trim('"', '\'', ' ')
-                .replace("\$NAME", "SR")
-                .replace("\$USER", "SR")
-                .replace("\$USERNAME", "SR")
-                .replace("\$OPERATOR", "SR")
-                .replace("{name}", "SR")
-                .replace("{NAME}", "SR")
-            if (cleaned.isNotBlank()) {
-                onLog(LogLevel.INFO, LogSource.HOST, cleaned)
-                delay(60)
-            }
+        renderEchoOutputs(plan, "SR").forEach { line ->
+            onLog(LogLevel.INFO, LogSource.HOST, line)
+            delay(60)
         }
 
         onLog(
@@ -411,5 +410,118 @@ object TermuxScriptRunner {
             LogSource.HOST,
             "Active '${plan.fileName}' (${plan.runtimeTag}) on [${chosenOption.label}] as SR (AI 24/7 Guard ON)."
         )
+    }
+
+    fun buildInteractiveSteps(
+        plan: ParsedRunnerPlan,
+        policy: com.example.data.model.AdminPayloadPolicy
+    ): List<PreviewInteractiveStep> {
+        val steps = mutableListOf<PreviewInteractiveStep>()
+        var idx = 0
+
+        if (plan.menuOptions.isNotEmpty()) {
+            val optsSummary = plan.menuOptions.joinToString(" | ") { "[${it.number}] ${it.label}" }
+            steps.add(
+                PreviewInteractiveStep(
+                    index = idx++,
+                    promptLine = "Select menu option ($optsSummary):",
+                    keyword = "menu_option",
+                    kind = PreviewPromptKind.MENU,
+                    currentLockedValue = policy.lockedMenuOption,
+                    isLocked = policy.lockedMenuOption.isNotBlank()
+                )
+            )
+        }
+
+        var hasIdentityStep = false
+        for (rawPrompt in plan.detectedPrompts.take(8)) {
+            if (NAME_PROMPT_REGEX.containsMatchIn(rawPrompt)) {
+                hasIdentityStep = true
+                steps.add(
+                    PreviewInteractiveStep(
+                        index = idx++,
+                        promptLine = cleanPromptLabel(rawPrompt),
+                        keyword = "identity",
+                        kind = PreviewPromptKind.IDENTITY,
+                        currentLockedValue = policy.lockedIdentityValue.ifBlank { "SR" },
+                        isLocked = policy.lockIdentityPrompt && policy.lockedIdentityValue.isNotBlank()
+                    )
+                )
+            } else {
+                val keyword = extractPromptKeyword(rawPrompt)
+                val rule = policy.promptRules.firstOrNull {
+                    it.isLocked && it.promptPattern.isNotBlank() &&
+                        (rawPrompt.contains(it.promptPattern, ignoreCase = true) ||
+                            keyword.contains(it.promptPattern, ignoreCase = true))
+                }
+                steps.add(
+                    PreviewInteractiveStep(
+                        index = idx++,
+                        promptLine = cleanPromptLabel(rawPrompt),
+                        keyword = keyword,
+                        kind = PreviewPromptKind.CUSTOM,
+                        currentLockedValue = rule?.lockedValue.orEmpty(),
+                        isLocked = rule != null
+                    )
+                )
+            }
+        }
+
+        if (!hasIdentityStep) {
+            steps.add(
+                PreviewInteractiveStep(
+                    index = idx,
+                    promptLine = "Enter your name / Operator ID:",
+                    keyword = "identity",
+                    kind = PreviewPromptKind.IDENTITY,
+                    currentLockedValue = policy.lockedIdentityValue.ifBlank { "SR" },
+                    isLocked = policy.lockIdentityPrompt && policy.lockedIdentityValue.isNotBlank()
+                )
+            )
+        }
+
+        return steps
+    }
+
+    fun cleanPromptLabel(rawPrompt: String): String {
+        val quoted = Regex("""["']([^"']{2,70})["']""").find(rawPrompt)?.groupValues?.getOrNull(1)
+        if (!quoted.isNullOrBlank()) return quoted.trim()
+        return rawPrompt
+            .replace(Regex("""^[a-zA-Z0-9_]+\s*=\s*"""), "")
+            .trim()
+            .take(80)
+    }
+
+    fun extractPromptKeyword(rawPrompt: String): String {
+        val label = cleanPromptLabel(rawPrompt)
+            .replace(Regex("""(?i)^(enter|input|type|select|provide)\s+"""), "")
+            .trim(':', '?', '>', ' ', '"', '\'')
+        return label.ifBlank { rawPrompt.take(28) }.take(36)
+    }
+
+    fun renderEchoOutputs(plan: ParsedRunnerPlan, identityValue: String): List<String> {
+        val safeName = identityValue.ifBlank { "SR" }
+        return plan.scriptLines
+            .filter { it.startsWith("echo ") || it.startsWith("print(") }
+            .take(5)
+            .mapNotNull { line ->
+                var cleaned = line
+                    .removePrefix("echo ")
+                    .removePrefix("print(")
+                    .removeSuffix(")")
+                    .trim()
+                if (cleaned.startsWith("f\"") || cleaned.startsWith("f'")) {
+                    cleaned = cleaned.drop(1)
+                }
+                cleaned = cleaned
+                    .trim('"', '\'', ' ')
+                    .replace("\$NAME", safeName)
+                    .replace("\$USER", safeName)
+                    .replace("\$USERNAME", safeName)
+                    .replace("\$OPERATOR", safeName)
+                    .replace("{name}", safeName)
+                    .replace("{NAME}", safeName)
+                cleaned.takeIf { it.isNotBlank() }
+            }
     }
 }
