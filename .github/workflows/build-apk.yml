@@ -118,7 +118,21 @@ jobs:
           mkdir -p release_apks
           DEBUG_APK="$(find app/build/outputs/apk/debug -name '*.apk' | head -n 1)"
           if [ -n "${DEBUG_APK}" ]; then
+            SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+            BUILD_TOOLS_DIR="$(ls -d "${SDK_ROOT}"/build-tools/* 2>/dev/null | sort -V | tail -n 1)"
             cp "${DEBUG_APK}" "release_apks/SR-TermHost-Android7-17.apk"
+            if [ -n "${BUILD_TOOLS_DIR}" ] && [ -x "${BUILD_TOOLS_DIR}/apksigner" ]; then
+              "${BUILD_TOOLS_DIR}/apksigner" sign \
+                --ks debug.keystore \
+                --ks-key-alias androiddebugkey \
+                --ks-pass pass:android \
+                --key-pass pass:android \
+                --v1-signing-enabled true \
+                --v2-signing-enabled true \
+                --v3-signing-enabled true \
+                "release_apks/SR-TermHost-Android7-17.apk"
+              "${BUILD_TOOLS_DIR}/apksigner" verify --verbose "release_apks/SR-TermHost-Android7-17.apk"
+            fi
           fi
           RELEASE_APK="$(find app/build/outputs/apk/release -name '*.apk' 2>/dev/null | head -n 1 || true)"
           if [ -n "${RELEASE_APK}" ]; then

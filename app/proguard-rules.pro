@@ -24,3 +24,10 @@
 # Credential Manager & Google Identity
 -keep class androidx.credentials.** { *; }
 -keep class com.google.android.libraries.identity.googleid.** { *; }
+
+# Manifest components & AndroidX startup/core factory
+-keep public class com.example.MainActivity { *; }
+-keep public class com.example.service.HostForegroundService { *; }
+-keep class androidx.core.app.CoreComponentFactory { *; }
+-keep class com.google.firebase.components.ComponentDiscoveryService { *; }
+-keep class * implements com.google.firebase.components.ComponentRegistrar { *; }
