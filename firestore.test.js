@@ -305,3 +305,106 @@ test("Shared admin ZIP/script payloads allow signed-in reads while preventing ta
   // Uploader Alice can delete it
   await assertSucceeds(aliceDb.collection("sharedPayloads").doc("shared_zip_1").delete());
 });
+
+test("AccessKeys enforce duration>=1m, device limits, revocation, creator controls, and Telegram maintenance config", async () => {
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const ts = new Date(Date.now() - 2000);
+  const keyCode = "SR-KEY-TEST99";
+
+  // HostConfig supports telegramChannelUrl and telegramPromptEnabled
+  const cfgRef = aliceDb.collection("users").doc(ALICE_UID).collection("config").doc("main");
+  await assertSucceeds(cfgRef.set({
+    ...buildValidConfig(ALICE_UID, ts),
+    telegramChannelUrl: "https://t.me/srtermhost",
+    telegramPromptEnabled: true,
+  }));
+
+  await assertFails(unauthDb.collection("accessKeys").doc(keyCode).get());
+
+  // Cannot create 0-minute key
+  await assertFails(
+    aliceDb.collection("accessKeys").doc(keyCode).set({
+      code: keyCode,
+      createdBy: ALICE_UID,
+      label: "Bad",
+      durationMinutes: 0,
+      maxDevices: 1,
+      boundDevices: [],
+      activatedAtMillis: 0,
+      expiresAtMillis: 0,
+      revoked: false,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Valid 1-device, 10-minute key
+  await assertSucceeds(
+    aliceDb.collection("accessKeys").doc(keyCode).set({
+      code: keyCode,
+      createdBy: ALICE_UID,
+      label: "User Pass",
+      durationMinutes: 10,
+      maxDevices: 1,
+      boundDevices: [],
+      activatedAtMillis: 0,
+      expiresAtMillis: 0,
+      revoked: false,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  const actMs = Date.now() - 1000;
+  const expMs = actMs + 600000;
+  // Bob binds first device safely
+  await assertSucceeds(
+    bobDb.collection("accessKeys").doc(keyCode).update({
+      boundDevices: ["dev_1"],
+      activatedAtMillis: actMs,
+      expiresAtMillis: expMs,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Exceeding 1 device limit fails
+  await assertFails(
+    bobDb.collection("accessKeys").doc(keyCode).update({
+      boundDevices: ["dev_1", "dev_2"],
+      activatedAtMillis: actMs,
+      expiresAtMillis: expMs,
+      updatedAt: new Date(Date.now() - 300),
+    })
+  );
+
+  // User cannot extend expiresAtMillis
+  await assertFails(
+    bobDb.collection("accessKeys").doc(keyCode).update({
+      boundDevices: ["dev_1"],
+      activatedAtMillis: actMs,
+      expiresAtMillis: expMs + 9999999,
+      updatedAt: new Date(Date.now() - 300),
+    })
+  );
+
+  // Non-creator Bob cannot revoke or delete
+  await assertFails(
+    bobDb.collection("accessKeys").doc(keyCode).update({
+      revoked: true,
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+  await assertFails(bobDb.collection("accessKeys").doc(keyCode).delete());
+
+  // Creator Alice can reset devices, revoke, and delete
+  await assertSucceeds(
+    aliceDb.collection("accessKeys").doc(keyCode).update({
+      boundDevices: [],
+      revoked: true,
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+  await assertSucceeds(aliceDb.collection("accessKeys").doc(keyCode).delete());
+});

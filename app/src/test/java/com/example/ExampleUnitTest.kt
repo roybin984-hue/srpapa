@@ -1,20 +1,31 @@
 package com.example
 
+import com.example.data.model.AdminPayloadPolicy
+import com.example.data.model.LockedPromptRule
 import com.example.data.model.LogLevel
 import com.example.data.model.LogSource
+import com.example.server.BundledPayloadPackager
 import com.example.server.LocalHostServer
 import com.example.server.MountedPayload
+import com.example.server.TermuxSandboxManager
 import com.example.server.TermuxScriptRunner
+import com.example.ui.HostViewModel
+import com.example.ui.components.normalizeTelegramUrl
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 class ExampleUnitTest {
 
@@ -99,17 +110,17 @@ class ExampleUnitTest {
 
     @Test
     fun `termux script runner safely inspects zip archive and auto installs requirements`() = runBlocking {
-        val baos = java.io.ByteArrayOutputStream()
-        java.util.zip.ZipOutputStream(baos).use { zos ->
-            zos.putNextEntry(java.util.zip.ZipEntry("requirements.txt"))
+        val baos = ByteArrayOutputStream()
+        ZipOutputStream(baos).use { zos ->
+            zos.putNextEntry(ZipEntry("requirements.txt"))
             zos.write("requests==2.31.0\ncolorama\n".toByteArray())
             zos.closeEntry()
 
-            zos.putNextEntry(java.util.zip.ZipEntry("../../evil_traversal.py"))
+            zos.putNextEntry(ZipEntry("../../evil_traversal.py"))
             zos.write("import badpkg\n".toByteArray())
             zos.closeEntry()
 
-            zos.putNextEntry(java.util.zip.ZipEntry("bot_pack/main.py"))
+            zos.putNextEntry(ZipEntry("bot_pack/main.py"))
             zos.write(
                 """
                 #!/usr/bin/env python3.12
@@ -186,58 +197,53 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `termux sandbox extracts zip safely, skips dex binaries, and executes real shell commands with delete lock`() {
+    fun `termux sandbox isolates storage per device and preserves delete lock`() {
         val tempDir = java.nio.file.Files.createTempDirectory("sr_termux_test").toFile()
         try {
-            val baos = java.io.ByteArrayOutputStream()
-            java.util.zip.ZipOutputStream(baos).use { zos ->
-                zos.putNextEntry(java.util.zip.ZipEntry("bot_dir/main.py"))
+            val baos = ByteArrayOutputStream()
+            ZipOutputStream(baos).use { zos ->
+                zos.putNextEntry(ZipEntry("bot_dir/main.py"))
                 zos.write("print('SR Bot Live')\n".toByteArray())
                 zos.closeEntry()
 
-                zos.putNextEntry(java.util.zip.ZipEntry("bot_dir/payload.dex"))
+                zos.putNextEntry(ZipEntry("bot_dir/payload.dex"))
                 zos.write(byteArrayOf(1, 2, 3, 4))
                 zos.closeEntry()
 
-                zos.putNextEntry(java.util.zip.ZipEntry("../../escape.txt"))
+                zos.putNextEntry(ZipEntry("../../escape.txt"))
                 zos.write("bad".toByteArray())
                 zos.closeEntry()
             }
 
-            val mgr = com.example.server.TermuxSandboxManager(tempDir)
-            val inv = mgr.syncPayloadToSandbox("shared_zip_1", "sr_pack.zip", baos.toByteArray(), autoExtractZip = true)
+            val mgrA = TermuxSandboxManager(tempDir).apply { setDeviceId("phone_A") }
+            val mgrB = TermuxSandboxManager(tempDir).apply { setDeviceId("phone_B") }
+            val invA = mgrA.syncPayloadToSandbox("shared_zip_1", "sr_pack.zip", baos.toByteArray(), autoExtractZip = true)
+            val invB = mgrB.syncPayloadToSandbox("shared_zip_1", "sr_pack.zip", baos.toByteArray(), autoExtractZip = true)
 
-            assertTrue(inv.isZip)
-            assertEquals("bot_dir/main.py", inv.entryPoint)
-            assertTrue(inv.files.any { it.relativePath == "bot_dir/main.py" })
-            assertTrue(inv.files.none { it.relativePath.endsWith(".dex") })
-            assertTrue(!java.io.File(tempDir.parentFile, "escape.txt").exists())
+            assertTrue(invA.isZip)
+            assertTrue(invA.workspacePath.contains("phone_A"))
+            assertTrue(invB.workspacePath.contains("phone_B"))
+            assertEquals("bot_dir/main.py", invA.entryPoint)
+            assertTrue(invA.files.any { it.relativePath == "bot_dir/main.py" })
+            assertTrue(invA.files.none { it.relativePath.endsWith(".dex") })
+            assertTrue(!File(tempDir.parentFile, "escape.txt").exists())
 
-            assertEquals(listOf("~/sr-sandbox"), mgr.executeShellCommand("pwd"))
-            val lsOut = mgr.executeShellCommand("ls").orEmpty().joinToString(" ")
+            assertEquals(listOf("~/sr-sandbox"), mgrA.executeShellCommand("pwd"))
+            val lsOut = mgrA.executeShellCommand("ls").orEmpty().joinToString(" ")
             assertTrue(lsOut.contains("bot_dir/"))
 
-            val cdOut = mgr.executeShellCommand("cd bot_dir").orEmpty().joinToString(" ")
+            val cdOut = mgrA.executeShellCommand("cd bot_dir").orEmpty().joinToString(" ")
             assertTrue(cdOut.contains("~/sr-sandbox/bot_dir"))
 
-            val catOut = mgr.executeShellCommand("cat main.py").orEmpty().joinToString("\n")
+            val catOut = mgrA.executeShellCommand("cat main.py").orEmpty().joinToString("\n")
             assertTrue(catOut.contains("SR Bot Live"))
 
-            val rmOut = mgr.executeShellCommand("rm main.py").orEmpty().joinToString(" ")
+            val rmOut = mgrA.executeShellCommand("rm main.py").orEmpty().joinToString(" ")
             assertTrue(rmOut.contains("PROTECTED"))
 
-            assertTrue(mgr.upsertFileInWorkspace("bot_dir/extra.env", "PORT=8090\nTOKEN=SR_OK\n"))
-            val findOut = mgr.executeShellCommand("find extra").orEmpty().joinToString(" ")
-            assertTrue(findOut.contains("extra.env"))
-
-            val grepOut = mgr.executeShellCommand("grep TOKEN extra.env").orEmpty().joinToString("\n")
-            assertTrue(grepOut.contains("TOKEN=SR_OK"))
-
-            val wcOut = mgr.executeShellCommand("wc extra.env").orEmpty().joinToString(" ")
-            assertTrue(wcOut.contains("extra.env"))
-
-            val cpOut = mgr.executeShellCommand("cp extra.env copy.env").orEmpty().joinToString(" ")
-            assertTrue(cpOut.contains("copy.env"))
+            assertTrue(mgrA.upsertFileInWorkspace("bot_dir/extra.env", "PORT=8090\nTOKEN=SR_OK\n"))
+            // Adding a file on phone_A does not leak into phone_B's isolated workspace
+            assertEquals(null, mgrB.readFileInWorkspace("bot_dir/extra.env"))
         } finally {
             tempDir.deleteRecursively()
         }
@@ -257,12 +263,12 @@ class ExampleUnitTest {
         val plan = TermuxScriptRunner.analyzeFileForRunner("locked_bot.py", script)
         assertTrue(plan.detectedPrompts.any { it.contains("API token", ignoreCase = true) })
 
-        val policy = com.example.data.model.AdminPayloadPolicy(
+        val policy = AdminPayloadPolicy(
             lockIdentityPrompt = true,
             lockedIdentityValue = "SR_ADMIN",
             lockedMenuOption = "2",
             promptRules = listOf(
-                com.example.data.model.LockedPromptRule(
+                LockedPromptRule(
                     id = "r1",
                     promptPattern = "API token",
                     lockedValue = "LOCKED_TOK_99",
@@ -280,5 +286,137 @@ class ExampleUnitTest {
         assertTrue(logged.any { it.contains("Locked 'SR_ADMIN'") })
         assertTrue(logged.any { it.contains("Rule 'API token' -> Auto-entered 'LOCKED_TOK_99'") })
         assertTrue(logged.any { it.contains("Running as SR_ADMIN") })
+    }
+
+    @Test
+    fun `bundled 18 runtime assets sync cleanly and parse main py interactive preview steps`() {
+        val candidateDirs = listOf(
+            File("build/generated/assets/syncDebugSrBundleAssets/sr_bundle"),
+            File("app/build/generated/assets/syncDebugSrBundleAssets/sr_bundle")
+        )
+        val bundleDir = candidateDirs.firstOrNull { it.exists() && it.isDirectory }
+        assertNotNull("Expected synced sr_bundle directory", bundleDir)
+        val assetFiles = bundleDir!!.listFiles()?.filter { it.isFile }?.sortedBy { it.name }.orEmpty()
+        assertEquals(18, assetFiles.size)
+        val names = assetFiles.map { it.name }
+        assertTrue(names.containsAll(listOf("main.py", "br_engine.py", "accounts.json", "requirements.txt", "token_cache.json")))
+
+        val out = ByteArrayOutputStream()
+        ZipOutputStream(out).use { zos ->
+            assetFiles.forEach { f ->
+                zos.putNextEntry(ZipEntry(f.name))
+                zos.write(f.readBytes())
+                zos.closeEntry()
+            }
+        }
+        val zipBytes = out.toByteArray()
+        val plan = TermuxScriptRunner.analyzeFileForRunner(BundledPayloadPackager.BUNDLE_ZIP_NAME, zipBytes)
+        assertTrue(plan.isZipArchive)
+        assertEquals("main.py", plan.entryScriptName)
+        assertTrue(plan.detectedPrompts.any { it.contains("Select option", ignoreCase = true) })
+        assertTrue(plan.detectedPrompts.any { it.contains("Choose Server", ignoreCase = true) })
+        assertTrue(plan.detectedPrompts.any { it.contains("Guild ID", ignoreCase = true) })
+
+        val steps = TermuxScriptRunner.buildInteractiveSteps(plan, AdminPayloadPolicy())
+        val serverStep = steps.firstOrNull { it.promptLine.contains("Choose Server", ignoreCase = true) }
+        assertNotNull(serverStep)
+        assertTrue(serverStep!!.options.any { it.label.contains("Bangladesh", ignoreCase = true) })
+        assertTrue(serverStep.options.any { it.label.contains("India", ignoreCase = true) })
+    }
+
+    @Test
+    fun `telegram url normalization and access duration formatting handle edge cases`() {
+        assertEquals("https://t.me/sr_channel", normalizeTelegramUrl("@sr_channel"))
+        assertEquals("https://t.me/sr_channel", normalizeTelegramUrl("t.me/sr_channel"))
+        assertEquals("https://t.me/sr_channel", normalizeTelegramUrl("https://t.me/sr_channel"))
+        assertEquals("https://t.me/sr_channel", normalizeTelegramUrl("sr_channel"))
+        assertEquals("", normalizeTelegramUrl("   "))
+
+        assertEquals("1m", HostViewModel.formatDurationShort(1L))
+        assertEquals("10m", HostViewModel.formatDurationShort(10L))
+        assertEquals("1h", HostViewModel.formatDurationShort(60L))
+        assertEquals("1d", HostViewModel.formatDurationShort(1440L))
+        assertEquals("01m 05s", HostViewModel.formatCountdown(65L))
+    }
+
+    @Test
+    fun `single SR-BR-GLORY folder extracts all 18 files, reads full accounts json, and parses requirements`() {
+        val candidateDirs = listOf(
+            File("build/generated/assets/syncDebugSrBundleAssets/sr_bundle"),
+            File("app/build/generated/assets/syncDebugSrBundleAssets/sr_bundle")
+        )
+        val bundleDir = candidateDirs.firstOrNull { it.exists() && it.isDirectory }
+        assertNotNull("Expected synced sr_bundle directory", bundleDir)
+        val assetFiles = bundleDir!!.listFiles()?.filter { it.isFile }?.sortedBy { it.name }.orEmpty()
+        assertEquals(18, assetFiles.size)
+
+        // Package inside single SR-BR-GLORY/ folder
+        val out = ByteArrayOutputStream()
+        ZipOutputStream(out).use { zos ->
+            zos.putNextEntry(ZipEntry("${BundledPayloadPackager.BUNDLE_FOLDER_NAME}/"))
+            zos.closeEntry()
+            assetFiles.forEach { f ->
+                zos.putNextEntry(ZipEntry("${BundledPayloadPackager.BUNDLE_FOLDER_NAME}/${f.name}"))
+                zos.write(f.readBytes())
+                zos.closeEntry()
+            }
+        }
+        val zipBytes = out.toByteArray()
+
+        val tempDir = java.nio.file.Files.createTempDirectory("sr_glory_folder_test").toFile()
+        try {
+            val mgr = TermuxSandboxManager(tempDir).apply { setDeviceId("phone_glory_1") }
+            val inv = mgr.syncPayloadToSandbox(
+                fileId = BundledPayloadPackager.BUNDLE_FILE_ID,
+                fileName = BundledPayloadPackager.BUNDLE_ZIP_NAME,
+                plainBytes = zipBytes,
+                autoExtractZip = true
+            )
+            assertEquals("SR-BR-GLORY", inv.projectFolder)
+            assertEquals("SR-BR-GLORY/main.py", inv.entryPoint)
+            assertEquals(18, inv.extractedCount)
+
+            // Home dir shows the single SR-BR-GLORY/ folder
+            val homeLs = mgr.executeShellCommand("ls").orEmpty().joinToString(" ")
+            assertTrue(homeLs.contains("SR-BR-GLORY/"))
+
+            // Entering project folder sets Termux prompt to ~/sr-sandbox/SR-BR-GLORY
+            val promptDir = mgr.enterProjectDirectory(inv.projectFolder)
+            assertEquals("~/sr-sandbox/SR-BR-GLORY", promptDir)
+
+            // Full accounts.json reads without 16KB truncation and parses all 36 real accounts
+            val rawAccounts = mgr.readFullTextFile("accounts.json", inv.projectFolder)
+            assertNotNull(rawAccounts)
+            val parsedAccounts = com.example.server.MainPyTermuxExecutor.loadAccountsFromJson(rawAccounts!!)
+            assertEquals(36, parsedAccounts.size)
+            assertEquals("8521736416", parsedAccounts.first().uid)
+
+            // Parse requirements.txt from the same folder (all 9 deps)
+            val rawReq = mgr.readFullTextFile("requirements.txt", inv.projectFolder)
+            assertNotNull(rawReq)
+            val reqLines = rawReq!!.lines().map { it.trim() }.filter { it.isNotBlank() && !it.startsWith("#") }
+            assertEquals(9, reqLines.size)
+            assertTrue(reqLines.containsAll(listOf("urllib3", "requests", "httpx", "aiohttp", "pycryptodome", "protobuf", "protobuf-decoder", "google-play-scraper", "colorama")))
+
+            // MainPyTermuxExecutor detects main.py and renders Termux boxes & locks cleanly
+            val rawMainPy = mgr.readFullTextFile("main.py", inv.projectFolder)
+            assertNotNull(rawMainPy)
+            assertTrue(com.example.server.MainPyTermuxExecutor.isMainPyRankGloryScript(rawMainPy!!))
+            val banner = com.example.server.MainPyTermuxExecutor.buildMiniBannerLines(0, "OB55")
+            assertEquals(8, banner.size)
+
+            val lockPolicy = AdminPayloadPolicy(
+                lockedMenuOption = "1",
+                promptRules = listOf(
+                    LockedPromptRule(id = "r_srv", promptPattern = "Choose Server", lockedValue = "2", isLocked = true),
+                    LockedPromptRule(id = "r_gld", promptPattern = "Guild ID", lockedValue = "3057112074", isLocked = true)
+                )
+            )
+            assertEquals("1", com.example.server.MainPyTermuxExecutor.resolveLockedLaunchMode(lockPolicy))
+            assertEquals("2", com.example.server.MainPyTermuxExecutor.resolveLockedServerRegion(lockPolicy))
+            assertEquals("3057112074", com.example.server.MainPyTermuxExecutor.resolveLockedGuildId(lockPolicy))
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 }

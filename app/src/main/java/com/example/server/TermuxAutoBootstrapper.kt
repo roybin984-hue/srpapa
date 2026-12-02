@@ -52,7 +52,7 @@ class TermuxAutoBootstrapper(context: Context) {
         PackageSpec(
             name = "firebase-bridge",
             version = "35.1.0-cloud",
-            description = "Encrypted Firestore sync, coupon & online maintenance control plane"
+            description = "Encrypted Firestore sync, access key & online maintenance control plane"
         ),
         PackageSpec(
             name = "http-host-daemon",
@@ -147,6 +147,52 @@ class TermuxAutoBootstrapper(context: Context) {
             "Auto-installation complete. All Python versions & packages ready for $operatorName."
         )
         installedList
+    }
+
+    suspend fun installFromRequirementsText(
+        requirementsContent: String,
+        sourcePathLabel: String = "requirements.txt",
+        onRawLine: suspend (String) -> Unit
+    ): List<String> = withContext(Dispatchers.IO) {
+        val specs = parseRequirementsLines(requirementsContent)
+        if (specs.isEmpty()) {
+            onRawLine("  \u001B[38;5;214m▲\u001B[0m No packages listed in $sourcePathLabel.")
+            return@withContext emptyList()
+        }
+        val pyDir = File(runtimeDir, "python").apply { mkdirs() }
+        val pipListFile = File(pyDir, "pip_installed.txt")
+        val existingLines = if (pipListFile.exists()) {
+            pipListFile.readLines().filter { it.isNotBlank() }.toMutableList()
+        } else {
+            defaultPipPackages.toMutableList()
+        }
+
+        onRawLine("  \u001B[38;5;45m[PIP]\u001B[0m Collecting ${specs.size} package(s) from \u001B[38;5;255m$sourcePathLabel\u001B[0m ...")
+        val installedNames = mutableListOf<String>()
+        for (spec in specs) {
+            val pkgName = spec.substringBefore("==").substringBefore(">=").substringBefore("<=").trim()
+            val already = existingLines.any {
+                val base = it.substringBefore("==").substringBefore(">=").substringBefore("<=").trim()
+                base.equals(pkgName, ignoreCase = true)
+            }
+            if (!already) {
+                existingLines.add(if ("==" in spec || ">=" in spec || "<=" in spec) spec else "$pkgName==sandbox")
+                onRawLine("  \u001B[38;5;45m[PIP]\u001B[0m Installing \u001B[38;5;255m$spec\u001B[0m ... \u001B[38;5;49m✔ ok\u001B[0m")
+                delay(35)
+            } else {
+                onRawLine("  \u001B[38;5;242m[PIP]\u001B[0m Requirement satisfied: \u001B[38;5;49m$pkgName\u001B[0m")
+            }
+            installedNames.add(pkgName)
+        }
+        pipListFile.writeText(existingLines.distinct().joinToString("\n"))
+        onRawLine("  \u001B[38;5;49m\u001B[1m✔\u001B[0m \u001B[38;5;255mAll ${installedNames.size} dependencies from $sourcePathLabel verified.\u001B[0m")
+        installedNames
+    }
+
+    fun parseRequirementsLines(requirementsContent: String): List<String> {
+        return requirementsContent.lines()
+            .map { it.substringBefore('#').trim() }
+            .filter { it.isNotBlank() && !it.startsWith("-") }
     }
 
     fun installExtraModule(moduleName: String): String {

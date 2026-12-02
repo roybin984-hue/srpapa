@@ -81,6 +81,50 @@ secrets {
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
 
+abstract class SyncSrBundleAssetsTask : org.gradle.api.DefaultTask() {
+  @get:org.gradle.api.tasks.InputDirectory
+  @get:org.gradle.api.tasks.PathSensitive(org.gradle.api.tasks.PathSensitivity.RELATIVE)
+  abstract val sourceDir: org.gradle.api.file.DirectoryProperty
+
+  @get:org.gradle.api.tasks.OutputDirectory
+  abstract val outputDir: org.gradle.api.file.DirectoryProperty
+
+  @org.gradle.api.tasks.TaskAction
+  fun syncAssets() {
+    val srcRoot = sourceDir.get().asFile
+    val destBundleDir = outputDir.get().dir("sr_bundle").asFile
+    if (destBundleDir.exists()) {
+      destBundleDir.deleteRecursively()
+    }
+    destBundleDir.mkdirs()
+    if (!srcRoot.exists()) return
+    val hashSuffixRegex = Regex("_[0-9a-fA-F]{8}(?=\\.[^.]+$)")
+    srcRoot.listFiles()
+      ?.filter { f ->
+        f.isFile && (
+          f.name.endsWith(".py", ignoreCase = true) ||
+            f.name.endsWith(".json", ignoreCase = true) ||
+            f.name.endsWith(".txt", ignoreCase = true)
+          )
+      }
+      ?.sortedBy { it.name }
+      ?.forEach { file ->
+        val cleanName = hashSuffixRegex.replace(file.name, "")
+        file.copyTo(destBundleDir.resolve(cleanName), overwrite = true)
+      }
+  }
+}
+
+androidComponents {
+  onVariants { variant ->
+    val taskName = "sync${variant.name.replaceFirstChar { it.uppercase() }}SrBundleAssets"
+    val syncTask = tasks.register<SyncSrBundleAssetsTask>(taskName) {
+      sourceDir.set(rootProject.layout.projectDirectory.dir("public/assets/aistudio"))
+    }
+    variant.sources.assets?.addGeneratedSourceDirectory(syncTask, SyncSrBundleAssetsTask::outputDir)
+  }
+}
+
 // Some unused dependencies are commented out below instead of being removed.
 // This makes it easy to add them back in the future if needed.
 dependencies {

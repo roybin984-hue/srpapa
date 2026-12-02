@@ -15,10 +15,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.AllInclusive
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.ConfirmationNumber
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.Refresh
@@ -48,8 +49,13 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.example.data.model.AccessKeySession
 import com.example.data.model.BootstrapPackage
 import com.example.data.model.HostConfig
+import com.example.ui.HostViewModel
+import com.example.ui.theme.AmberContainer
+import com.example.ui.theme.AmberOnContainer
+import com.example.ui.theme.CrimsonLock
 import com.example.ui.theme.CyanContainer
 import com.example.ui.theme.CyanOnContainer
 import com.example.ui.theme.CyanSecondary
@@ -70,7 +76,11 @@ fun NodeSettingsDialog(
     isCloudSynced: Boolean,
     privateVaultPath: String,
     sealedCount: Int,
-    onOpenRedeemCoupon: () -> Unit,
+    accessSession: AccessKeySession?,
+    remainingSeconds: Long,
+    deviceId: String,
+    onOpenAccessKey: () -> Unit,
+    onLogoutAccessKey: () -> Unit,
     onToggle24x7: (Boolean) -> Unit,
     onToggleOverlay: (Boolean) -> Unit,
     onEnterMiniOverlay: () -> Unit,
@@ -138,7 +148,8 @@ fun NodeSettingsDialog(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    // Credits & Redeem Coupon Card
+                    // Access Key & Per-Device Isolated Session Card
+                    val hasValidSession = accessSession != null && remainingSeconds > 0L
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
                         shape = MaterialTheme.shapes.medium,
@@ -155,32 +166,59 @@ fun NodeSettingsDialog(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text("Execution Credits", style = MaterialTheme.typography.labelLarge)
+                                    Text("Access Key Session", style = MaterialTheme.typography.labelLarge)
                                     Text(
-                                        text = "1 Credit = 1 Run • Redeem code for more",
+                                        text = if (hasValidSession && accessSession != null) {
+                                            "Key: ${accessSession.code} • ${HostViewModel.formatCountdown(remainingSeconds)} left"
+                                        } else {
+                                            "Device ${deviceId.take(12)} • Requires active key"
+                                        },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
-                                StatusPill("${config.credits} CR", EmeraldContainer, EmeraldOnContainer)
-                            }
-                            Button(
-                                onClick = {
-                                    onDismiss()
-                                    onOpenRedeemCoupon()
-                                },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(48.dp)
-                                    .testTag("settings_redeem_coupon_button"),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = CyanSecondary,
-                                    contentColor = TerminalBg
+                                StatusPill(
+                                    label = if (hasValidSession) "ACTIVE" else "LOCKED",
+                                    containerColor = if (hasValidSession) EmeraldContainer else AmberContainer,
+                                    contentColor = if (hasValidSession) EmeraldOnContainer else AmberOnContainer
                                 )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Icon(Icons.Filled.ConfirmationNumber, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Redeem Coupon Code")
+                                Button(
+                                    onClick = {
+                                        onDismiss()
+                                        onOpenAccessKey()
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("settings_access_key_button"),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = CyanSecondary,
+                                        contentColor = TerminalBg
+                                    )
+                                ) {
+                                    Icon(Icons.Filled.Key, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(if (hasValidSession) "Switch / View Key" else "Enter Access Key", maxLines = 1)
+                                }
+                                if (hasValidSession) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            onDismiss()
+                                            onLogoutAccessKey()
+                                        },
+                                        modifier = Modifier
+                                            .height(48.dp)
+                                            .testTag("settings_logout_key_button"),
+                                        border = BorderStroke(1.dp, CrimsonLock)
+                                    ) {
+                                        Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = "Log Out Key", tint = CrimsonLock, modifier = Modifier.size(18.dp))
+                                    }
+                                }
                             }
                         }
                     }
@@ -203,7 +241,7 @@ fun NodeSettingsDialog(
                                 Text("Firebase Online Sync", style = MaterialTheme.typography.labelLarge)
                                 Text(
                                     text = if (isCloudSynced) {
-                                        "Live cloud sync active (credits & files)"
+                                        "Live cloud sync active (keys & files)"
                                     } else {
                                         "Private guest sandbox active"
                                     },

@@ -55,12 +55,22 @@ import com.example.ui.theme.SlateBorder
 import com.example.ui.theme.SlateSurface
 import com.example.ui.theme.TerminalBg
 
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
+
 @Composable
 fun MaintenanceBanner(
     visible: Boolean,
     message: String,
+    telegramChannelUrl: String = "",
+    telegramPromptEnabled: Boolean = false,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val normalizedTg = normalizeTelegramUrl(telegramChannelUrl)
     AnimatedVisibility(visible = visible, modifier = modifier) {
         Surface(
             modifier = Modifier.fillMaxWidth(),
@@ -92,6 +102,34 @@ fun MaintenanceBanner(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
+                }
+                if (telegramPromptEnabled && normalizedTg.isNotBlank()) {
+                    FilledTonalButton(
+                        onClick = {
+                            runCatching {
+                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(normalizedTg)).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                context.startActivity(intent)
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("banner_join_telegram_button"),
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = CyanSecondary,
+                            contentColor = TerminalBg
+                        )
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                            contentDescription = "Join Telegram",
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Telegram", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                    }
                 }
             }
         }

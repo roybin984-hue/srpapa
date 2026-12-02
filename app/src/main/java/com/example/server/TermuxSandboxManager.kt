@@ -24,12 +24,22 @@ class TermuxSandboxManager internal constructor(
     }
 
     @Volatile
+    private var deviceIsolationId: String = "default_device"
+
+    @Volatile
     var currentWorkspaceDir: File = sandboxRoot
         private set
 
     @Volatile
     var currentRelDir: String = ""
         private set
+
+    fun setDeviceId(deviceId: String) {
+        val clean = deviceId.replace(Regex("[^a-zA-Z0-9_\\-]"), "_").take(48).ifBlank { "default_device" }
+        deviceIsolationId = clean
+    }
+
+    fun getDeviceIsolationId(): String = deviceIsolationId
 
     fun syncPayloadToSandbox(
         fileId: String,
@@ -39,7 +49,8 @@ class TermuxSandboxManager internal constructor(
         adminAddedFiles: Map<String, String> = emptyMap()
     ): SandboxInventory {
         val safeId = fileId.replace(Regex("[^a-zA-Z0-9_\\-]"), "_").ifBlank { "default_ws" }
-        val workspace = File(sandboxRoot, safeId)
+        val deviceRoot = File(sandboxRoot, deviceIsolationId)
+        val workspace = File(deviceRoot, safeId)
         val isZip = TermuxScriptRunner.isZipPayload(fileName, plainBytes)
 
         if (isZip && autoExtractZip) {
@@ -47,7 +58,14 @@ class TermuxSandboxManager internal constructor(
                 workspace.deleteRecursively()
             }
             workspace.mkdirs()
-            extractZipSafely(workspace, plainBytes)
+            val forceFolderPrefix = if (fileName.equals(BundledPayloadPackager.BUNDLE_ZIP_NAME, ignoreCase = true) &&
+                !zipHasSingleRootFolder(plainBytes)
+            ) {
+                BundledPayloadPackager.BUNDLE_FOLDER_NAME
+            } else {
+                ""
+            }
+            extractZipSafely(workspace, plainBytes, forceFolderPrefix)
         } else {
             workspace.mkdirs()
             val cleanName = sanitizeRelPath(fileName).ifBlank { "payload.sh" }
@@ -58,11 +76,18 @@ class TermuxSandboxManager internal constructor(
             }
         }
 
+        val detectedProjectFolder = detectSingleTopFolder(workspace)
+
         // Inject/apply Admin-configured extra files & patches into the extracted workspace
         for ((relPath, content) in adminAddedFiles) {
             val cleanRel = sanitizeRelPath(relPath)
             if (cleanRel.isNotBlank() && !isProhibitedExecutable(cleanRel)) {
-                val target = resolveInside(workspace, cleanRel)
+                val targetPath = if (detectedProjectFolder.isNotBlank() && !cleanRel.contains('/')) {
+                    "$detectedProjectFolder/$cleanRel"
+                } else {
+                    cleanRel
+                }
+                val target = resolveInside(workspace, targetPath)
                 target?.let {
                     it.parentFile?.mkdirs()
                     it.writeText(content, Charsets.UTF_8)
@@ -108,6 +133,11 @@ class TermuxSandboxManager internal constructor(
             }
         }
 
+        val finalProjectFolder = entryPoint
+            ?.substringBeforeLast('/', "")
+            ?.takeIf { it.isNotBlank() }
+            ?: detectedProjectFolder
+
         currentWorkspaceDir = workspace
         currentRelDir = ""
 
@@ -115,12 +145,24 @@ class TermuxSandboxManager internal constructor(
             fileId = fileId,
             sourceFileName = fileName,
             isZip = isZip,
-            workspacePath = "~/sr-sandbox/$safeId",
+            workspacePath = "~/sr-sandbox/$deviceIsolationId/$safeId",
+            projectFolder = finalProjectFolder,
             entryPoint = entryPoint,
             extractedCount = extracted.count { !it.isDirectory },
             files = extracted,
             previewSnippet = previewText
         )
+    }
+
+    fun enterProjectDirectory(folderRel: String): String {
+        val clean = sanitizeRelPath(folderRel)
+        if (clean.isNotBlank()) {
+            val target = resolveInside(currentWorkspaceDir, clean)
+            if (target != null && target.exists() && target.isDirectory) {
+                currentRelDir = target.relativeTo(currentWorkspaceDir).path.replace('\\', '/')
+            }
+        }
+        return getCurrentPromptDir()
     }
 
     fun upsertFileInWorkspace(relPath: String, content: String): Boolean {
@@ -132,7 +174,40 @@ class TermuxSandboxManager internal constructor(
         return true
     }
 
-    private fun extractZipSafely(workspace: File, zipBytes: ByteArray) {
+    private fun zipHasSingleRootFolder(zipBytes: ByteArray): Boolean {
+        return try {
+            val topDirs = mutableSetOf<String>()
+            var hasRootFile = false
+            ZipInputStream(ByteArrayInputStream(zipBytes)).use { zis ->
+                while (true) {
+                    val entry = zis.nextEntry ?: break
+                    val clean = sanitizeRelPath(entry.name)
+                    if (clean.isNotBlank()) {
+                        if ('/' in clean) {
+                            topDirs.add(clean.substringBefore('/'))
+                        } else if (!entry.isDirectory) {
+                            hasRootFile = true
+                        }
+                    }
+                    zis.closeEntry()
+                }
+            }
+            !hasRootFile && topDirs.size == 1
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun detectSingleTopFolder(workspace: File): String {
+        val children = workspace.listFiles { f -> f.name != ".nomedia" }.orEmpty()
+        return if (children.size == 1 && children[0].isDirectory) {
+            children[0].name
+        } else {
+            ""
+        }
+    }
+
+    private fun extractZipSafely(workspace: File, zipBytes: ByteArray, folderPrefix: String = "") {
         var entryCount = 0
         var totalBytes = 0L
         val buffer = ByteArray(8192)
@@ -141,7 +216,12 @@ class TermuxSandboxManager internal constructor(
             while (entryCount < MAX_ZIP_ENTRIES && totalBytes < MAX_EXTRACT_TOTAL_BYTES) {
                 val entry = zis.nextEntry ?: break
                 val rawName = entry.name.replace('\\', '/')
-                val safeRel = sanitizeRelPath(rawName)
+                val safeRelRaw = sanitizeRelPath(rawName)
+                val safeRel = if (folderPrefix.isNotBlank() && safeRelRaw.isNotBlank()) {
+                    "$folderPrefix/$safeRelRaw"
+                } else {
+                    safeRelRaw
+                }
                 if (safeRel.isNotBlank() && !isProhibitedExecutable(safeRel)) {
                     val dest = resolveInside(workspace, safeRel)
                     if (dest != null) {
@@ -375,9 +455,67 @@ class TermuxSandboxManager internal constructor(
     }
 
     fun readFileInWorkspace(relPath: String): String? {
-        val target = resolveInside(currentWorkspaceDir, relPath) ?: return null
-        if (!target.exists() || target.isDirectory) return null
+        val target = resolveInside(currentActiveDir(), relPath)
+            ?.takeIf { it.exists() && !it.isDirectory }
+            ?: resolveInside(currentWorkspaceDir, relPath)?.takeIf { it.exists() && !it.isDirectory }
+            ?: return null
         return readTextPreview(target, 6000)
+    }
+
+    fun resolveFileInActiveOrProject(relPath: String, projectFolder: String = ""): File? {
+        val cleanRel = sanitizeRelPath(relPath)
+        if (cleanRel.isBlank()) return null
+        resolveInside(currentActiveDir(), cleanRel)
+            ?.takeIf { it.exists() && !it.isDirectory }
+            ?.let { return it }
+        resolveInside(currentWorkspaceDir, cleanRel)
+            ?.takeIf { it.exists() && !it.isDirectory }
+            ?.let { return it }
+        val proj = projectFolder.ifBlank { detectSingleTopFolder(currentWorkspaceDir) }
+        if (proj.isNotBlank() && !cleanRel.contains('/')) {
+            resolveInside(currentWorkspaceDir, "$proj/$cleanRel")
+                ?.takeIf { it.exists() && !it.isDirectory }
+                ?.let { return it }
+        }
+        return null
+    }
+
+    fun readFullTextFile(
+        relPath: String,
+        projectFolder: String = "",
+        maxBytes: Int = 2 * 1024 * 1024
+    ): String? {
+        val target = resolveFileInActiveOrProject(relPath, projectFolder) ?: return null
+        return try {
+            val size = target.length().coerceAtMost(maxBytes.toLong()).toInt()
+            val bytes = ByteArray(size)
+            target.inputStream().use { input ->
+                var offset = 0
+                while (offset < size) {
+                    val n = input.read(bytes, offset, size - offset)
+                    if (n <= 0) break
+                    offset += n
+                }
+                String(bytes, 0, offset, Charsets.UTF_8)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun writeFileInProject(relPath: String, content: String, projectFolder: String = ""): Boolean {
+        val cleanRel = sanitizeRelPath(relPath)
+        if (cleanRel.isBlank() || isProhibitedExecutable(cleanRel)) return false
+        val proj = projectFolder.ifBlank { detectSingleTopFolder(currentWorkspaceDir) }
+        val targetPath = if (proj.isNotBlank() && !cleanRel.contains('/')) {
+            "$proj/$cleanRel"
+        } else {
+            cleanRel
+        }
+        val target = resolveInside(currentWorkspaceDir, targetPath) ?: return false
+        target.parentFile?.mkdirs()
+        target.writeText(content, Charsets.UTF_8)
+        return true
     }
 
     private fun currentActiveDir(): File {

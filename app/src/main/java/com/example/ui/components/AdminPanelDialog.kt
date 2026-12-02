@@ -58,13 +58,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.example.data.model.AccessKey
 import com.example.data.model.AdminChatMessage
 import com.example.data.model.AdminPayloadPolicy
-import com.example.data.model.CouponCode
 import com.example.data.model.HostConfig
 import com.example.data.model.HostedFile
 import com.example.data.model.SandboxInventory
 import com.example.server.ParsedRunnerPlan
+import com.example.server.PreviewInteractiveStep
 import com.example.ui.theme.AmberContainer
 import com.example.ui.theme.AmberMaint
 import com.example.ui.theme.AmberOnContainer
@@ -79,10 +80,10 @@ import com.example.ui.theme.TerminalBg
 import com.example.ui.theme.TextPrimary
 
 /**
- * Hidden Admin Panel unlocked exclusively via secret Terminal command `1298`.
- * Allows admin to upload/create/activate/delete hosted files, inspect extracted ZIP/script previews,
- * lock prompt/input values and user options, chat with Gemini AI + Auto-Configure,
- * auto-generate SR-GAMER-... coupons, and control Maintenance Mode & node settings.
+ * Admin Control Center allowing Admin to upload/create/activate/delete hosted files,
+ * inspect extracted ZIP/script previews, lock user-panel prompt steps and options,
+ * chat with Gemini AI + Auto-Configure, issue timed device-limited Access Keys,
+ * and control Maintenance Mode & Telegram channel prompts.
  */
 @Composable
 fun AdminPanelDialog(
@@ -94,22 +95,25 @@ fun AdminPanelDialog(
     adminAiBusy: Boolean,
     adminAiError: String?,
     hostedFiles: List<HostedFile>,
-    coupons: List<CouponCode>,
+    accessKeys: List<AccessKey>,
     isCloudSynced: Boolean,
     onUploadFileBytes: (fileName: String, mimeType: String, bytes: ByteArray) -> Unit,
     onActivateFile: (HostedFile) -> Unit,
     onDeleteFile: (HostedFile) -> Unit,
     onUpdatePolicy: ((AdminPayloadPolicy) -> AdminPayloadPolicy) -> Unit,
+    onLockPreviewStep: (PreviewInteractiveStep, String, Boolean) -> Unit,
     onReadSandboxFile: (String) -> String,
     onUpsertSandboxFile: (relPath: String, content: String) -> Unit,
     onAdminTestRun: () -> Unit,
     onSendAiChat: (String) -> Unit,
     onAiAutoConfigure: (String) -> Unit,
-    onGenerateCoupon: (customCodeOrBlank: String, creditsReward: Long, maxUses: Long) -> Unit,
-    onAutoGenerateCoupons: (count: Int, creditsReward: Long, maxUses: Long) -> Unit,
-    onDeleteCoupon: (String) -> Unit,
-    onAdjustCredits: (Long) -> Unit,
+    onCreateAccessKey: (customCodeOrBlank: String, label: String, durationMinutes: Long, maxDevices: Long) -> Unit,
+    onAutoGenerateAccessKeys: (count: Int, label: String, durationMinutes: Long, maxDevices: Long) -> Unit,
+    onRevokeAccessKey: (code: String, revoked: Boolean) -> Unit,
+    onResetAccessKeyDevices: (code: String) -> Unit,
+    onDeleteAccessKey: (code: String) -> Unit,
     onToggleMaintenance: (Boolean) -> Unit,
+    onSaveTelegramConfig: (telegramUrl: String, telegramEnabled: Boolean) -> Unit,
     onSaveNodeSettings: (nodeName: String, maintMessage: String, portText: String) -> Unit,
     onClearConsole: () -> Unit,
     onProbeHost: () -> Unit,
@@ -118,7 +122,7 @@ fun AdminPanelDialog(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
-    var activeSection by remember { mutableIntStateOf(0) } // 0 = Files, 1 = Preview & Locks, 2 = AI, 3 = Coupons, 4 = System
+    var activeSection by remember { mutableIntStateOf(0) } // 0 = Files, 1 = Preview & Locks, 2 = AI, 3 = Keys, 4 = System
     var showCreateScriptDialog by remember { mutableStateOf(false) }
 
     var selectedPreviewFile by remember(sandboxInventory?.fileId) {
@@ -168,7 +172,7 @@ fun AdminPanelDialog(
                         Column {
                             Text("Admin Control Center", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                text = if (isCloudSynced) "Firebase Online Mode • ${config.credits} CR" else "Private Sandbox • ${config.credits} CR",
+                                text = if (isCloudSynced) "Firebase Online Mode • Admin" else "Private Sandbox • Admin",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = CyanSecondary
                             )
@@ -195,7 +199,7 @@ fun AdminPanelDialog(
                         "Files (${hostedFiles.size})",
                         "Preview & Locks",
                         "AI Chat",
-                        "Coupons (${coupons.size})",
+                        "Keys (${accessKeys.size})",
                         "System"
                     ).forEachIndexed { idx, label ->
                         val selected = activeSection == idx
@@ -357,6 +361,7 @@ fun AdminPanelDialog(
                             onReadSandboxFile = onReadSandboxFile,
                             onUpsertSandboxFile = onUpsertSandboxFile,
                             onAdminTestRun = onAdminTestRun,
+                            onLockPreviewStep = onLockPreviewStep,
                             onUpdatePolicy = onUpdatePolicy
                         )
 
@@ -411,7 +416,7 @@ fun AdminPanelDialog(
                                     ) {
                                         Column(modifier = Modifier.padding(10.dp)) {
                                             Text(
-                                                text = if (msg.isUser) "ADMIN (1298)" else "GEMINI AI",
+                                                text = if (msg.isUser) "ADMIN" else "GEMINI AI",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 fontWeight = FontWeight.Bold,
                                                 color = if (msg.isUser) CyanSecondary else AmberMaint
@@ -490,21 +495,20 @@ fun AdminPanelDialog(
                             }
                         }
 
-                        3 -> AdminCouponsSection(
-                            config = config,
-                            adminPolicy = adminPolicy,
-                            coupons = coupons,
-                            onAdjustCredits = onAdjustCredits,
-                            onAutoGenerateCoupons = onAutoGenerateCoupons,
-                            onGenerateCoupon = onGenerateCoupon,
-                            onDeleteCoupon = onDeleteCoupon,
-                            onUpdatePolicy = onUpdatePolicy
+                        3 -> AdminAccessKeysSection(
+                            accessKeys = accessKeys,
+                            onAutoGenerateKeys = onAutoGenerateAccessKeys,
+                            onCreateCustomKey = onCreateAccessKey,
+                            onRevokeKey = onRevokeAccessKey,
+                            onResetDevices = onResetAccessKeyDevices,
+                            onDeleteKey = onDeleteAccessKey
                         )
 
                         else -> AdminSystemSection(
                             config = config,
                             adminPolicy = adminPolicy,
                             onToggleMaintenance = onToggleMaintenance,
+                            onSaveTelegramConfig = onSaveTelegramConfig,
                             onSaveNodeSettings = onSaveNodeSettings,
                             onUpdatePolicy = onUpdatePolicy,
                             onClearConsole = onClearConsole,

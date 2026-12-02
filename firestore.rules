@@ -39,6 +39,8 @@ service cloud.firestore {
              data.vaultLocked is bool &&
              data.maintenanceMode is bool &&
              data.maintenanceMessage is string && data.maintenanceMessage.size() <= 200 &&
+             (!('telegramChannelUrl' in data) || (data.telegramChannelUrl is string && data.telegramChannelUrl.size() <= 200)) &&
+             (!('telegramPromptEnabled' in data) || data.telegramPromptEnabled is bool) &&
              data.activeFileId is string && data.activeFileId.size() <= 128 &&
              data.hostPort is int && data.hostPort >= 1024 && data.hostPort <= 65535 &&
              data.autoInstalled is bool &&
@@ -83,8 +85,9 @@ service cloud.firestore {
                        incoming().keys().hasOnly([
                          'userId', 'operatorName', 'nodeName', 'onlineConnected',
                          'hostRunning', 'vaultLocked', 'maintenanceMode',
-                         'maintenanceMessage', 'activeFileId', 'hostPort',
-                         'autoInstalled', 'credits', 'createdAt', 'updatedAt'
+                         'maintenanceMessage', 'telegramChannelUrl', 'telegramPromptEnabled',
+                         'activeFileId', 'hostPort', 'autoInstalled', 'credits',
+                         'createdAt', 'updatedAt'
                        ]) &&
                        isValidHostConfig(incoming());
 
@@ -96,8 +99,8 @@ service cloud.firestore {
                        incoming().diff(existing()).affectedKeys().hasOnly([
                          'operatorName', 'nodeName', 'onlineConnected',
                          'hostRunning', 'vaultLocked', 'maintenanceMode',
-                         'maintenanceMessage', 'activeFileId', 'hostPort',
-                         'autoInstalled', 'credits', 'updatedAt'
+                         'maintenanceMessage', 'telegramChannelUrl', 'telegramPromptEnabled',
+                         'activeFileId', 'hostPort', 'autoInstalled', 'credits', 'updatedAt'
                        ]);
 
       allow delete: if isOwner(userId) && isValidId(configId);
@@ -270,6 +273,74 @@ service cloud.firestore {
                          isValidId(chunkId) &&
                          get(/databases/$(database)/documents/sharedPayloads/$(fileId)).data.uploadedBy == request.auth.uid;
       }
+    }
+
+    function isValidAccessKey(data) {
+      return data.code is string && isValidCouponCode(data.code) &&
+             data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128 &&
+             data.label is string && data.label.size() <= 80 &&
+             data.durationMinutes is int && data.durationMinutes >= 1 && data.durationMinutes <= 525600 &&
+             data.maxDevices is int && data.maxDevices >= 0 && data.maxDevices <= 1000 &&
+             data.boundDevices is list && data.boundDevices.size() <= 1000 &&
+             data.activatedAtMillis is int && data.activatedAtMillis >= 0 &&
+             data.expiresAtMillis is int && data.expiresAtMillis >= 0 &&
+             data.revoked is bool &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    match /accessKeys/{keyCode} {
+      allow list: if isSignedIn();
+      allow get: if isSignedIn() && isValidCouponCode(keyCode);
+
+      allow create: if isSignedIn() &&
+                       isValidCouponCode(keyCode) &&
+                       incoming().keys().hasAll([
+                         'code', 'createdBy', 'label', 'durationMinutes', 'maxDevices',
+                         'boundDevices', 'activatedAtMillis', 'expiresAtMillis', 'revoked',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'code', 'createdBy', 'label', 'durationMinutes', 'maxDevices',
+                         'boundDevices', 'activatedAtMillis', 'expiresAtMillis', 'revoked',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().code == keyCode &&
+                       incoming().createdBy == request.auth.uid &&
+                       incoming().boundDevices.size() == 0 &&
+                       incoming().activatedAtMillis == 0 &&
+                       incoming().expiresAtMillis == 0 &&
+                       incoming().revoked == false &&
+                       isValidAccessKey(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidCouponCode(keyCode) &&
+                       isValidAccessKey(incoming()) &&
+                       incoming().code == existing().code &&
+                       incoming().createdBy == existing().createdBy &&
+                       incoming().createdAt == existing().createdAt &&
+                       (
+                         (existing().createdBy == request.auth.uid &&
+                          incoming().diff(existing()).affectedKeys().hasOnly([
+                            'label', 'durationMinutes', 'maxDevices', 'boundDevices',
+                            'activatedAtMillis', 'expiresAtMillis', 'revoked', 'updatedAt'
+                          ])) ||
+                         (!existing().revoked &&
+                          incoming().label == existing().label &&
+                          incoming().durationMinutes == existing().durationMinutes &&
+                          incoming().maxDevices == existing().maxDevices &&
+                          incoming().revoked == existing().revoked &&
+                          incoming().diff(existing()).affectedKeys().hasOnly([
+                            'boundDevices', 'activatedAtMillis', 'expiresAtMillis', 'updatedAt'
+                          ]) &&
+                          (existing().maxDevices == 0 || incoming().boundDevices.size() <= existing().maxDevices) &&
+                          incoming().boundDevices.hasAll(existing().boundDevices) &&
+                          (existing().expiresAtMillis == 0 ||
+                            (incoming().activatedAtMillis == existing().activatedAtMillis &&
+                             incoming().expiresAtMillis == existing().expiresAtMillis)))
+                       );
+
+      allow delete: if isSignedIn() && existing().createdBy == request.auth.uid;
     }
   }
 }

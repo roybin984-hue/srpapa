@@ -1,7 +1,8 @@
 package com.example.data.repository
 
 import android.content.Context
-import com.example.data.model.CouponCode
+import com.example.data.model.AccessKey
+import com.example.data.model.AccessKeySession
 import com.example.data.model.HostConfig
 import com.example.data.model.HostedFile
 import com.example.data.model.LogLevel
@@ -14,12 +15,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.UUID
 
 interface HostDataStore {
     val isGuestMode: Boolean
     fun observeConfig(): Flow<HostConfig?>
     fun observeHostedFiles(): Flow<List<HostedFile>>
-    fun observeCoupons(): Flow<List<CouponCode>>
+    fun observeAccessKeys(): Flow<List<AccessKey>>
     suspend fun ensureDefaultConfig(): Result<Unit>
     suspend fun updateConfigFields(
         operatorName: String? = null,
@@ -29,10 +31,11 @@ interface HostDataStore {
         vaultLocked: Boolean? = null,
         maintenanceMode: Boolean? = null,
         maintenanceMessage: String? = null,
+        telegramChannelUrl: String? = null,
+        telegramPromptEnabled: Boolean? = null,
         activeFileId: String? = null,
         hostPort: Long? = null,
-        autoInstalled: Boolean? = null,
-        credits: Long? = null
+        autoInstalled: Boolean? = null
     ): Result<Unit>
 
     suspend fun uploadAndActivateFile(
@@ -48,13 +51,80 @@ interface HostDataStore {
 
     suspend fun resolveCloudCiphertext(file: HostedFile): String
 
-    suspend fun createCoupon(code: String, creditsReward: Long, maxUses: Long): Result<CouponCode>
+    suspend fun createAccessKey(
+        code: String,
+        label: String,
+        durationMinutes: Long,
+        maxDevices: Long
+    ): Result<AccessKey>
 
-    suspend fun deleteCoupon(code: String): Result<Unit>
+    suspend fun deleteAccessKey(code: String): Result<Unit>
 
-    suspend fun redeemCoupon(rawCode: String): Result<Long>
+    suspend fun revokeAccessKey(code: String, revoked: Boolean): Result<Unit>
+
+    suspend fun resetAccessKeyDevices(code: String): Result<Unit>
+
+    suspend fun activateAccessKey(rawCode: String, deviceId: String): Result<AccessKeySession>
+
+    suspend fun validateSession(code: String, deviceId: String): Result<AccessKeySession>
 
     suspend fun appendLog(level: LogLevel, source: LogSource, message: String): Result<Unit>
+}
+
+class DeviceIdentityAndSessionStore(context: Context) {
+    private val prefs = context.applicationContext.getSharedPreferences("sr_access_session", Context.MODE_PRIVATE)
+
+    fun getOrCreateDeviceId(): String {
+        val existing = prefs.getString("device_id", null)?.trim()
+        if (!existing.isNullOrBlank()) return existing
+        val created = "dev_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+        prefs.edit().putString("device_id", created).apply()
+        return created
+    }
+
+    fun loadSession(): AccessKeySession? {
+        val code = prefs.getString("active_key_code", null)?.trim() ?: return null
+        if (code.isBlank()) return null
+        val expiresAt = prefs.getLong("active_key_expires_at", 0L)
+        if (expiresAt > 0L && System.currentTimeMillis() >= expiresAt) {
+            clearSession()
+            return null
+        }
+        return AccessKeySession(
+            code = code,
+            label = prefs.getString("active_key_label", "") ?: "",
+            deviceId = getOrCreateDeviceId(),
+            durationMinutes = prefs.getLong("active_key_duration_min", 10L),
+            maxDevices = prefs.getLong("active_key_max_devices", 1L),
+            boundDevicesCount = prefs.getInt("active_key_bound_count", 1),
+            activatedAtMillis = prefs.getLong("active_key_activated_at", 0L),
+            expiresAtMillis = expiresAt
+        )
+    }
+
+    fun saveSession(session: AccessKeySession) {
+        prefs.edit()
+            .putString("active_key_code", session.code)
+            .putString("active_key_label", session.label)
+            .putLong("active_key_duration_min", session.durationMinutes)
+            .putLong("active_key_max_devices", session.maxDevices)
+            .putInt("active_key_bound_count", session.boundDevicesCount)
+            .putLong("active_key_activated_at", session.activatedAtMillis)
+            .putLong("active_key_expires_at", session.expiresAtMillis)
+            .apply()
+    }
+
+    fun clearSession() {
+        prefs.edit()
+            .remove("active_key_code")
+            .remove("active_key_label")
+            .remove("active_key_duration_min")
+            .remove("active_key_max_devices")
+            .remove("active_key_bound_count")
+            .remove("active_key_activated_at")
+            .remove("active_key_expires_at")
+            .apply()
+    }
 }
 
 class FirestoreHostDataStore(
@@ -67,7 +137,7 @@ class FirestoreHostDataStore(
 
     override fun observeHostedFiles(): Flow<List<HostedFile>> = repo.observeHostedFiles(uid)
 
-    override fun observeCoupons(): Flow<List<CouponCode>> = repo.observeCoupons(uid)
+    override fun observeAccessKeys(): Flow<List<AccessKey>> = repo.observeAccessKeys(uid)
 
     override suspend fun ensureDefaultConfig(): Result<Unit> = repo.ensureDefaultConfig(uid)
 
@@ -79,10 +149,11 @@ class FirestoreHostDataStore(
         vaultLocked: Boolean?,
         maintenanceMode: Boolean?,
         maintenanceMessage: String?,
+        telegramChannelUrl: String?,
+        telegramPromptEnabled: Boolean?,
         activeFileId: String?,
         hostPort: Long?,
-        autoInstalled: Boolean?,
-        credits: Long?
+        autoInstalled: Boolean?
     ): Result<Unit> = repo.updateConfigFields(
         userId = uid,
         operatorName = operatorName,
@@ -92,10 +163,11 @@ class FirestoreHostDataStore(
         vaultLocked = vaultLocked,
         maintenanceMode = maintenanceMode,
         maintenanceMessage = maintenanceMessage,
+        telegramChannelUrl = telegramChannelUrl,
+        telegramPromptEnabled = telegramPromptEnabled,
         activeFileId = activeFileId,
         hostPort = hostPort,
-        autoInstalled = autoInstalled,
-        credits = credits
+        autoInstalled = autoInstalled
     )
 
     override suspend fun uploadAndActivateFile(
@@ -121,14 +193,27 @@ class FirestoreHostDataStore(
     override suspend fun resolveCloudCiphertext(file: HostedFile): String =
         repo.resolveCloudCiphertext(uid, file)
 
-    override suspend fun createCoupon(code: String, creditsReward: Long, maxUses: Long): Result<CouponCode> =
-        repo.createCoupon(uid, code, creditsReward, maxUses)
+    override suspend fun createAccessKey(
+        code: String,
+        label: String,
+        durationMinutes: Long,
+        maxDevices: Long
+    ): Result<AccessKey> = repo.createAccessKey(uid, code, label, durationMinutes, maxDevices)
 
-    override suspend fun deleteCoupon(code: String): Result<Unit> =
-        repo.deleteCoupon(uid, code)
+    override suspend fun deleteAccessKey(code: String): Result<Unit> =
+        repo.deleteAccessKey(uid, code)
 
-    override suspend fun redeemCoupon(rawCode: String): Result<Long> =
-        repo.redeemCoupon(uid, rawCode)
+    override suspend fun revokeAccessKey(code: String, revoked: Boolean): Result<Unit> =
+        repo.revokeAccessKey(uid, code, revoked)
+
+    override suspend fun resetAccessKeyDevices(code: String): Result<Unit> =
+        repo.resetAccessKeyDevices(uid, code)
+
+    override suspend fun activateAccessKey(rawCode: String, deviceId: String): Result<AccessKeySession> =
+        repo.activateAccessKey(uid, rawCode, deviceId)
+
+    override suspend fun validateSession(code: String, deviceId: String): Result<AccessKeySession> =
+        repo.validateSession(uid, code, deviceId)
 
     override suspend fun appendLog(level: LogLevel, source: LogSource, message: String): Result<Unit> =
         repo.appendLog(uid, level, source, message)
@@ -143,27 +228,38 @@ class GuestHostDataStore(
     private val prefs = context.applicationContext.getSharedPreferences("sr_guest_store", Context.MODE_PRIVATE)
     private val _config = MutableStateFlow(loadConfig())
     private val _files = MutableStateFlow(loadFiles())
-    private val _coupons = MutableStateFlow(loadCoupons())
+    private val _accessKeys = MutableStateFlow(loadAccessKeys())
 
     override fun observeConfig(): Flow<HostConfig?> = _config.asStateFlow()
 
     override fun observeHostedFiles(): Flow<List<HostedFile>> = _files.asStateFlow()
 
-    override fun observeCoupons(): Flow<List<CouponCode>> = _coupons.asStateFlow()
+    override fun observeAccessKeys(): Flow<List<AccessKey>> = _accessKeys.asStateFlow()
 
     override suspend fun ensureDefaultConfig(): Result<Unit> {
-        val current = _config.value
-        saveConfig(current)
+        saveConfig(_config.value)
         return Result.success(Unit)
     }
 
-    fun seedDefaultPayloadIfEmpty(
+    fun seedBundledPackIfNeeded(
+        fileId: String,
         fileName: String,
         mimeType: String,
         plainBytes: ByteArray
     ): Boolean {
-        if (_files.value.isNotEmpty()) return false
-        val fileId = "sr_runtime_default"
+        val currentFiles = _files.value
+        val onlyLegacyPlaceholder = currentFiles.size == 1 && currentFiles.first().id == "sr_runtime_default"
+        val existingBundled = currentFiles.firstOrNull { it.id == fileId }
+        val newSha = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(plainBytes)
+            .joinToString("") { "%02x".format(it) }
+        val upgradeExistingBundled = existingBundled != null && existingBundled.sha256Hash != newSha
+        if (currentFiles.isNotEmpty() && !onlyLegacyPlaceholder && !upgradeExistingBundled) {
+            return false
+        }
+        if (onlyLegacyPlaceholder) {
+            vault.deleteLocalSealedFile("sr_runtime_default")
+        }
         val envelope = vault.sealAndEncrypt(GUEST_UID, fileId, plainBytes)
         val now = Timestamp.now()
         val seeded = HostedFile(
@@ -175,16 +271,22 @@ class GuestHostDataStore(
             sha256Hash = envelope.sha256Hex,
             encryptedPayload = "",
             encryptionIv = "",
-            active = true,
-            createdAt = now,
+            active = existingBundled?.active ?: true,
+            createdAt = existingBundled?.createdAt ?: now,
             updatedAt = now
         )
-        val list = listOf(seeded)
+        val list = if (upgradeExistingBundled) {
+            currentFiles.map { if (it.id == fileId) seeded else it }
+        } else {
+            listOf(seeded)
+        }
         saveFiles(list)
         _files.value = list
-        val updatedCfg = _config.value.copy(activeFileId = fileId, updatedAt = now)
-        saveConfig(updatedCfg)
-        _config.value = updatedCfg
+        if (!upgradeExistingBundled) {
+            val updatedCfg = _config.value.copy(activeFileId = fileId, updatedAt = now)
+            saveConfig(updatedCfg)
+            _config.value = updatedCfg
+        }
         return true
     }
 
@@ -196,10 +298,11 @@ class GuestHostDataStore(
         vaultLocked: Boolean?,
         maintenanceMode: Boolean?,
         maintenanceMessage: String?,
+        telegramChannelUrl: String?,
+        telegramPromptEnabled: Boolean?,
         activeFileId: String?,
         hostPort: Long?,
-        autoInstalled: Boolean?,
-        credits: Long?
+        autoInstalled: Boolean?
     ): Result<Unit> {
         val cur = _config.value
         val updated = cur.copy(
@@ -210,10 +313,11 @@ class GuestHostDataStore(
             vaultLocked = vaultLocked ?: cur.vaultLocked,
             maintenanceMode = maintenanceMode ?: cur.maintenanceMode,
             maintenanceMessage = maintenanceMessage?.trim()?.take(200) ?: cur.maintenanceMessage,
+            telegramChannelUrl = telegramChannelUrl?.trim()?.take(200) ?: cur.telegramChannelUrl,
+            telegramPromptEnabled = telegramPromptEnabled ?: cur.telegramPromptEnabled,
             activeFileId = activeFileId?.take(128) ?: cur.activeFileId,
             hostPort = hostPort?.takeIf { it in 1024L..65535L } ?: cur.hostPort,
             autoInstalled = autoInstalled ?: cur.autoInstalled,
-            credits = credits?.coerceIn(0L, 100000L) ?: cur.credits,
             updatedAt = Timestamp.now()
         )
         saveConfig(updated)
@@ -273,71 +377,148 @@ class GuestHostDataStore(
 
     override suspend fun resolveCloudCiphertext(file: HostedFile): String = file.encryptedPayload
 
-    override suspend fun createCoupon(code: String, creditsReward: Long, maxUses: Long): Result<CouponCode> {
+    override suspend fun createAccessKey(
+        code: String,
+        label: String,
+        durationMinutes: Long,
+        maxDevices: Long
+    ): Result<AccessKey> {
         val clean = code.trim().uppercase()
-        if (!clean.matches(COUPON_REGEX)) {
-            return Result.failure(IllegalArgumentException("Use uppercase letters, numbers, or '-' (3-40 chars)"))
+        if (!clean.matches(ACCESS_KEY_REGEX)) {
+            return Result.failure(IllegalArgumentException("Use A-Z, 0-9, or '-' (3-40 chars)"))
         }
-        if (_coupons.value.any { it.code == clean }) {
-            return Result.failure(IllegalStateException("Coupon '$clean' already exists"))
+        if (_accessKeys.value.any { it.code == clean }) {
+            return Result.failure(IllegalStateException("Access key '$clean' already exists"))
         }
-        val reward = creditsReward.coerceIn(1L, 100000L)
-        val limit = maxUses.coerceIn(1L, 10000L)
-        val created = CouponCode(
+        val safeDuration = durationMinutes.coerceIn(1L, 525600L)
+        val safeDevices = maxDevices.coerceIn(0L, 1000L)
+        val created = AccessKey(
             id = clean,
             code = clean,
             createdBy = GUEST_UID,
-            creditsReward = reward,
-            maxUses = limit,
-            usedCount = 0L,
-            createdAt = Timestamp.now()
+            label = label.trim().take(80),
+            durationMinutes = safeDuration,
+            maxDevices = safeDevices,
+            boundDevices = emptyList(),
+            activatedAtMillis = 0L,
+            expiresAtMillis = 0L,
+            revoked = false,
+            createdAt = Timestamp.now(),
+            updatedAt = Timestamp.now()
         )
-        val updated = listOf(created) + _coupons.value
-        saveCoupons(updated)
-        _coupons.value = updated
+        val updated = listOf(created) + _accessKeys.value
+        saveAccessKeys(updated)
+        _accessKeys.value = updated
         return Result.success(created)
     }
 
-    override suspend fun deleteCoupon(code: String): Result<Unit> {
+    override suspend fun deleteAccessKey(code: String): Result<Unit> {
         val clean = code.trim().uppercase()
-        val updated = _coupons.value.filterNot { it.code == clean }
-        saveCoupons(updated)
-        _coupons.value = updated
+        val updated = _accessKeys.value.filterNot { it.code == clean }
+        saveAccessKeys(updated)
+        _accessKeys.value = updated
         return Result.success(Unit)
     }
 
-    override suspend fun redeemCoupon(rawCode: String): Result<Long> {
+    override suspend fun revokeAccessKey(code: String, revoked: Boolean): Result<Unit> {
+        val clean = code.trim().uppercase()
+        val updated = _accessKeys.value.map {
+            if (it.code == clean) it.copy(revoked = revoked, updatedAt = Timestamp.now()) else it
+        }
+        saveAccessKeys(updated)
+        _accessKeys.value = updated
+        return Result.success(Unit)
+    }
+
+    override suspend fun resetAccessKeyDevices(code: String): Result<Unit> {
+        val clean = code.trim().uppercase()
+        val updated = _accessKeys.value.map {
+            if (it.code == clean) it.copy(boundDevices = emptyList(), updatedAt = Timestamp.now()) else it
+        }
+        saveAccessKeys(updated)
+        _accessKeys.value = updated
+        return Result.success(Unit)
+    }
+
+    override suspend fun activateAccessKey(rawCode: String, deviceId: String): Result<AccessKeySession> {
         val clean = rawCode.trim().uppercase()
-        if (!clean.matches(COUPON_REGEX)) {
-            return Result.failure(IllegalArgumentException("Invalid coupon format"))
+        if (!clean.matches(ACCESS_KEY_REGEX)) {
+            return Result.failure(IllegalArgumentException("Invalid access key format"))
         }
-        val target = _coupons.value.firstOrNull { it.code == clean }
-            ?: return Result.failure(IllegalArgumentException("Coupon '$clean' not found"))
-
-        val redeemedSet = prefs.getStringSet("redeemed_coupons", emptySet())?.toMutableSet() ?: mutableSetOf()
-        if (clean in redeemedSet) {
-            return Result.failure(IllegalStateException("You already redeemed '$clean'"))
+        val key = _accessKeys.value.firstOrNull { it.code == clean }
+            ?: return Result.failure(IllegalArgumentException("Access key '$clean' not found"))
+        if (key.revoked) {
+            return Result.failure(IllegalStateException("Access key '$clean' has been revoked by Admin"))
         }
-        if (target.usedCount >= target.maxUses) {
-            return Result.failure(IllegalStateException("Coupon limit (${target.maxUses}) reached"))
+        val now = System.currentTimeMillis()
+        if (key.expiresAtMillis > 0L && now >= key.expiresAtMillis) {
+            return Result.failure(IllegalStateException("Access key '$clean' has expired"))
         }
-
-        val updatedCoupons = _coupons.value.map {
-            if (it.code == clean) it.copy(usedCount = it.usedCount + 1L) else it
+        val alreadyBound = deviceId in key.boundDevices
+        if (!alreadyBound && key.maxDevices > 0L && key.boundDevices.size >= key.maxDevices) {
+            return Result.failure(
+                IllegalStateException("Device limit reached (${key.boundDevices.size}/${key.maxDevices} devices)")
+            )
         }
-        saveCoupons(updatedCoupons)
-        _coupons.value = updatedCoupons
+        val newActivated = if (key.activatedAtMillis > 0L) key.activatedAtMillis else now
+        val newExpires = if (key.expiresAtMillis > 0L) key.expiresAtMillis else now + key.durationMinutes * 60_000L
+        val newDevices = if (alreadyBound) key.boundDevices else (key.boundDevices + deviceId)
 
-        redeemedSet.add(clean)
-        prefs.edit().putStringSet("redeemed_coupons", redeemedSet).apply()
+        val updatedList = _accessKeys.value.map {
+            if (it.code == clean) {
+                it.copy(
+                    boundDevices = newDevices,
+                    activatedAtMillis = newActivated,
+                    expiresAtMillis = newExpires,
+                    updatedAt = Timestamp.now()
+                )
+            } else {
+                it
+            }
+        }
+        saveAccessKeys(updatedList)
+        _accessKeys.value = updatedList
 
-        val cur = _config.value
-        val newCredits = (cur.credits + target.creditsReward).coerceAtMost(100000L)
-        val updatedCfg = cur.copy(credits = newCredits, updatedAt = Timestamp.now())
-        saveConfig(updatedCfg)
-        _config.value = updatedCfg
+        return Result.success(
+            AccessKeySession(
+                code = key.code,
+                label = key.label,
+                deviceId = deviceId,
+                durationMinutes = key.durationMinutes,
+                maxDevices = key.maxDevices,
+                boundDevicesCount = newDevices.size,
+                activatedAtMillis = newActivated,
+                expiresAtMillis = newExpires
+            )
+        )
+    }
 
-        return Result.success(target.creditsReward)
+    override suspend fun validateSession(code: String, deviceId: String): Result<AccessKeySession> {
+        val clean = code.trim().uppercase()
+        val key = _accessKeys.value.firstOrNull { it.code == clean }
+            ?: return Result.failure(IllegalStateException("Access key no longer exists"))
+        if (key.revoked) {
+            return Result.failure(IllegalStateException("Access key revoked"))
+        }
+        val now = System.currentTimeMillis()
+        if (key.expiresAtMillis > 0L && now >= key.expiresAtMillis) {
+            return Result.failure(IllegalStateException("Access key expired"))
+        }
+        if (deviceId !in key.boundDevices) {
+            return Result.failure(IllegalStateException("Device binding reset by Admin"))
+        }
+        return Result.success(
+            AccessKeySession(
+                code = key.code,
+                label = key.label,
+                deviceId = deviceId,
+                durationMinutes = key.durationMinutes,
+                maxDevices = key.maxDevices,
+                boundDevicesCount = key.boundDevices.size,
+                activatedAtMillis = key.activatedAtMillis,
+                expiresAtMillis = key.expiresAtMillis
+            )
+        )
     }
 
     override suspend fun appendLog(level: LogLevel, source: LogSource, message: String): Result<Unit> =
@@ -357,10 +538,11 @@ class GuestHostDataStore(
                 "maintenanceMessage",
                 "System under scheduled maintenance by SR"
             ) ?: "System under scheduled maintenance by SR",
+            telegramChannelUrl = prefs.getString("telegramChannelUrl", "") ?: "",
+            telegramPromptEnabled = prefs.getBoolean("telegramPromptEnabled", false),
             activeFileId = prefs.getString("activeFileId", "") ?: "",
             hostPort = prefs.getLong("hostPort", 8090L),
-            autoInstalled = prefs.getBoolean("autoInstalled", false),
-            credits = prefs.getLong("credits", 1L)
+            autoInstalled = prefs.getBoolean("autoInstalled", false)
         )
     }
 
@@ -373,10 +555,11 @@ class GuestHostDataStore(
             .putBoolean("vaultLocked", cfg.vaultLocked)
             .putBoolean("maintenanceMode", cfg.maintenanceMode)
             .putString("maintenanceMessage", cfg.maintenanceMessage)
+            .putString("telegramChannelUrl", cfg.telegramChannelUrl)
+            .putBoolean("telegramPromptEnabled", cfg.telegramPromptEnabled)
             .putString("activeFileId", cfg.activeFileId)
             .putLong("hostPort", cfg.hostPort)
             .putBoolean("autoInstalled", cfg.autoInstalled)
-            .putLong("credits", cfg.credits)
             .apply()
     }
 
@@ -425,21 +608,36 @@ class GuestHostDataStore(
         prefs.edit().putString("hosted_files_json", arr.toString()).apply()
     }
 
-    private fun loadCoupons(): List<CouponCode> {
-        val raw = prefs.getString("coupons_json", null) ?: return emptyList()
+    private fun loadAccessKeys(): List<AccessKey> {
+        val raw = prefs.getString("access_keys_json", null) ?: return emptyList()
         return try {
             val arr = JSONArray(raw)
             buildList {
                 for (i in 0 until arr.length()) {
                     val obj = arr.getJSONObject(i)
+                    val devArr = obj.optJSONArray("boundDevices")
+                    val devices = buildList {
+                        if (devArr != null) {
+                            for (j in 0 until devArr.length()) {
+                                val d = devArr.optString(j)
+                                if (d.isNotBlank()) add(d)
+                            }
+                        }
+                    }
+                    val createdSec = obj.optLong("createdAtSec", 0L)
                     add(
-                        CouponCode(
+                        AccessKey(
                             id = obj.getString("code"),
                             code = obj.getString("code"),
                             createdBy = obj.optString("createdBy", GUEST_UID),
-                            creditsReward = obj.optLong("creditsReward", 1L),
-                            maxUses = obj.optLong("maxUses", 1L),
-                            usedCount = obj.optLong("usedCount", 0L)
+                            label = obj.optString("label", ""),
+                            durationMinutes = obj.optLong("durationMinutes", 10L),
+                            maxDevices = obj.optLong("maxDevices", 1L),
+                            boundDevices = devices,
+                            activatedAtMillis = obj.optLong("activatedAtMillis", 0L),
+                            expiresAtMillis = obj.optLong("expiresAtMillis", 0L),
+                            revoked = obj.optBoolean("revoked", false),
+                            createdAt = if (createdSec > 0L) Timestamp(createdSec, 0) else null
                         )
                     )
                 }
@@ -449,24 +647,29 @@ class GuestHostDataStore(
         }
     }
 
-    private fun saveCoupons(coupons: List<CouponCode>) {
+    private fun saveAccessKeys(keys: List<AccessKey>) {
         val arr = JSONArray()
-        for (c in coupons) {
+        for (k in keys) {
             arr.put(
                 JSONObject().apply {
-                    put("code", c.code)
-                    put("createdBy", c.createdBy)
-                    put("creditsReward", c.creditsReward)
-                    put("maxUses", c.maxUses)
-                    put("usedCount", c.usedCount)
+                    put("code", k.code)
+                    put("createdBy", k.createdBy)
+                    put("label", k.label)
+                    put("durationMinutes", k.durationMinutes)
+                    put("maxDevices", k.maxDevices)
+                    put("boundDevices", JSONArray(k.boundDevices))
+                    put("activatedAtMillis", k.activatedAtMillis)
+                    put("expiresAtMillis", k.expiresAtMillis)
+                    put("revoked", k.revoked)
+                    put("createdAtSec", k.createdAt?.seconds ?: (System.currentTimeMillis() / 1000L))
                 }
             )
         }
-        prefs.edit().putString("coupons_json", arr.toString()).apply()
+        prefs.edit().putString("access_keys_json", arr.toString()).apply()
     }
 
     companion object {
         const val GUEST_UID = "guest_sr"
-        private val COUPON_REGEX = Regex("^[A-Z0-9\\-]{3,40}$")
+        private val ACCESS_KEY_REGEX = Regex("^[A-Z0-9\\-]{3,40}$")
     }
 }

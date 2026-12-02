@@ -1,27 +1,38 @@
 package com.example.ui
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.AdminAiAssistant
+import com.example.data.model.AccessKey
+import com.example.data.model.AccessKeySession
 import com.example.data.model.AdminChatMessage
 import com.example.data.model.AdminPayloadPolicy
 import com.example.data.model.BootstrapPackage
 import com.example.data.model.ConsoleLine
-import com.example.data.model.CouponCode
 import com.example.data.model.HostConfig
 import com.example.data.model.HostedFile
+import com.example.data.model.LockedPromptRule
 import com.example.data.model.LogLevel
 import com.example.data.model.LogSource
 import com.example.data.model.ProbeResult
 import com.example.data.model.SandboxInventory
+import com.example.data.model.TerminalWizardChoice
+import com.example.data.model.TerminalWizardPrompt
 import com.example.data.model.UiState
+import com.example.data.model.WizardStepId
 import com.example.data.repository.AdminPolicyStore
+import com.example.data.repository.DeviceIdentityAndSessionStore
 import com.example.data.repository.GuestHostDataStore
 import com.example.data.repository.HostDataStore
 import com.example.security.CryptoVaultManager
+import com.example.server.BundledPayloadPackager
 import com.example.server.LocalHostServer
+import com.example.server.MainPyTermuxExecutor
 import com.example.server.MountedPayload
 import com.example.server.ParsedRunnerPlan
+import com.example.server.PreviewInteractiveStep
+import com.example.server.PreviewPromptKind
 import com.example.server.TermuxAutoBootstrapper
 import com.example.server.TermuxSandboxManager
 import com.example.server.TermuxScriptRunner
@@ -35,6 +46,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
@@ -48,12 +60,14 @@ import java.util.UUID
 import kotlin.coroutines.cancellation.CancellationException
 
 class HostViewModel(
+    private val appContext: Context,
     private val dataStore: HostDataStore,
     private val vault: CryptoVaultManager,
     private val bootstrapper: TermuxAutoBootstrapper,
     private val sandboxManager: TermuxSandboxManager,
     private val policyStore: AdminPolicyStore,
     private val currentUserId: String,
+    private val sessionStore: DeviceIdentityAndSessionStore = DeviceIdentityAndSessionStore(appContext),
     private val aiAssistant: AdminAiAssistant = AdminAiAssistant()
 ) : ViewModel() {
 
@@ -61,6 +75,7 @@ class HostViewModel(
     private val secureRandom = SecureRandom()
 
     val isCloudSynced: Boolean = !dataStore.isGuestMode
+    val deviceId: String = sessionStore.getOrCreateDeviceId()
 
     val adminPolicy: StateFlow<AdminPayloadPolicy> = policyStore.policy
 
@@ -70,15 +85,29 @@ class HostViewModel(
     private val _activeRunnerPlan = MutableStateFlow<ParsedRunnerPlan?>(null)
     val activeRunnerPlan: StateFlow<ParsedRunnerPlan?> = _activeRunnerPlan.asStateFlow()
 
-    private val _redeemFeedback = MutableStateFlow<Pair<Boolean, String>?>(null)
-    val redeemFeedback: StateFlow<Pair<Boolean, String>?> = _redeemFeedback.asStateFlow()
+    private val _accessSession = MutableStateFlow(sessionStore.loadSession())
+    val accessSession: StateFlow<AccessKeySession?> = _accessSession.asStateFlow()
+
+    private val _remainingSeconds = MutableStateFlow(
+        computeRemainingSeconds(sessionStore.loadSession())
+    )
+    val remainingSeconds: StateFlow<Long> = _remainingSeconds.asStateFlow()
+
+    private val _accessKeyFeedback = MutableStateFlow<Pair<Boolean, String>?>(null)
+    val accessKeyFeedback: StateFlow<Pair<Boolean, String>?> = _accessKeyFeedback.asStateFlow()
+
+    private val _showAccessKeyDialog = MutableStateFlow(false)
+    val showAccessKeyDialog: StateFlow<Boolean> = _showAccessKeyDialog.asStateFlow()
+
+    private val _showTelegramPrompt = MutableStateFlow(false)
+    val showTelegramPrompt: StateFlow<Boolean> = _showTelegramPrompt.asStateFlow()
 
     private val _adminChatMessages = MutableStateFlow(
         listOf(
             AdminChatMessage(
                 id = "ai_welcome",
                 isUser = false,
-                text = "SR Admin AI ready. Ask me to inspect the uploaded ZIP/script preview or tap 'AI Auto-Check & Apply' to configure locks & auto-cycle automatically."
+                text = "SR Admin AI ready. Ask me to inspect the bundled/uploaded ZIP preview or tap 'AI Auto-Apply' to configure locks & auto-cycle."
             )
         )
     )
@@ -126,14 +155,21 @@ class HostViewModel(
     private val _pendingRunnerPlan = MutableStateFlow<ParsedRunnerPlan?>(null)
     val pendingRunnerPlan: StateFlow<ParsedRunnerPlan?> = _pendingRunnerPlan.asStateFlow()
 
+    private val _terminalWizardPrompt = MutableStateFlow<TerminalWizardPrompt?>(null)
+    val terminalWizardPrompt: StateFlow<TerminalWizardPrompt?> = _terminalWizardPrompt.asStateFlow()
+
     private val _selectedRouteLabel = MutableStateFlow("Direct 24/7")
     val selectedRouteLabel: StateFlow<String> = _selectedRouteLabel.asStateFlow()
 
     private val _showAdminPanel = MutableStateFlow(false)
     val showAdminPanel: StateFlow<Boolean> = _showAdminPanel.asStateFlow()
 
-    private val _showRedeemDialog = MutableStateFlow(false)
-    val showRedeemDialog: StateFlow<Boolean> = _showRedeemDialog.asStateFlow()
+    private var wizardPendingAccountTotal: Int = 4
+    private var wizardPendingRegion: String = "BD"
+    private var genericPendingPlan: ParsedRunnerPlan? = null
+    private var genericPendingSteps: List<PreviewInteractiveStep> = emptyList()
+    private var genericPendingStepIdx: Int = 0
+    private var genericPendingAnswers: MutableMap<String, String> = mutableMapOf()
 
     private val localServer = LocalHostServer(
         scope = viewModelScope,
@@ -181,8 +217,8 @@ class HostViewModel(
             initialValue = UiState.Loading
         )
 
-    val couponsState: StateFlow<UiState<List<CouponCode>>> = dataStore.observeCoupons()
-        .map<List<CouponCode>, UiState<List<CouponCode>>> { list ->
+    val accessKeysState: StateFlow<UiState<List<AccessKey>>> = dataStore.observeAccessKeys()
+        .map<List<AccessKey>, UiState<List<AccessKey>>> { list ->
             UiState.Success(list.sortedByDescending { it.createdAt?.seconds ?: 0L })
         }
         .catch { error ->
@@ -200,24 +236,27 @@ class HostViewModel(
 
     private var syncRuntimeJob: Job? = null
     private var watchdogJob: Job? = null
+    private var sessionTickerJob: Job? = null
+    private var activeRunJob: Job? = null
     private var lastMountedSignature: String? = null
     private var lastNotifiedFileId: String? = null
     private var hadMountedPayload: Boolean = false
+    private var lastSharedPayloadId: String? = null
 
     @Volatile
     private var userStoppedManually: Boolean = false
 
-    @Volatile
-    private var runCreditCharged: Boolean = false
-
     init {
+        sandboxManager.setDeviceId(deviceId)
         initializeEnvironment()
         observeRuntimeSync()
         startAutoRecoveryWatchdog()
+        startSessionExpiryTicker()
     }
 
-    private fun appendBanner() {
-        appendLocalConsole(LogLevel.SUCCESS, LogSource.TERM, "SR TermHost Ready (Operator: SR | Python 3.8–3.13 + AI Guard)")
+    private fun computeRemainingSeconds(session: AccessKeySession?): Long {
+        if (session == null || session.expiresAtMillis <= 0L) return 0L
+        return ((session.expiresAtMillis - System.currentTimeMillis()).coerceAtLeast(0L)) / 1000L
     }
 
     private fun initializeEnvironment() {
@@ -226,25 +265,130 @@ class HostViewModel(
             dataStore.updateConfigFields(operatorName = LOCKED_OPERATOR)
             runAutoBootstrap(forceReinstall = false, silent = true)
 
-            if (dataStore is GuestHostDataStore) {
-                withContext(Dispatchers.IO) {
-                    dataStore.seedDefaultPayloadIfEmpty(
-                        fileName = DEFAULT_RUNTIME_FILE_NAME,
-                        mimeType = "text/x-shellscript",
-                        plainBytes = DEFAULT_RUNTIME_SCRIPT.toByteArray(Charsets.UTF_8)
-                    )
+            val bundledBytes = withContext(Dispatchers.IO) {
+                BundledPayloadPackager.buildZipArchive(appContext)
+            }
+            if (bundledBytes != null) {
+                if (dataStore is GuestHostDataStore) {
+                    withContext(Dispatchers.IO) {
+                        dataStore.seedBundledPackIfNeeded(
+                            fileId = BundledPayloadPackager.BUNDLE_FILE_ID,
+                            fileName = BundledPayloadPackager.BUNDLE_ZIP_NAME,
+                            mimeType = "application/zip",
+                            plainBytes = bundledBytes
+                        )
+                    }
+                } else {
+                    val existing = runCatching {
+                        dataStore.observeHostedFiles().first()
+                    }.getOrDefault(emptyList())
+                    val bundledSha = BundledPayloadPackager.sha256Hex(bundledBytes)
+                    val existingBundled = existing.firstOrNull {
+                        it.id == "${CryptoVaultManager.SHARED_FILE_PREFIX}bundled_br" ||
+                            it.id == BundledPayloadPackager.BUNDLE_FILE_ID
+                    }
+                    val shouldSeedCloud = existing.isEmpty() ||
+                        (existing.size == 1 && existing.first().id == "sr_runtime_default") ||
+                        (existingBundled != null && existingBundled.sha256Hash != bundledSha && existing.size == 1)
+                    if (shouldSeedCloud) {
+                        val fileId = "${CryptoVaultManager.SHARED_FILE_PREFIX}bundled_br"
+                        val envelope = withContext(Dispatchers.Default) {
+                            vault.sealSharedAndEncrypt(fileId, bundledBytes)
+                        }
+                        dataStore.uploadAndActivateFile(
+                            fileId = fileId,
+                            fileName = BundledPayloadPackager.BUNDLE_ZIP_NAME,
+                            mimeType = "application/zip",
+                            sizeBytes = bundledBytes.size.toLong(),
+                            envelope = envelope,
+                            existingFileIdsToDeactivate = existing.map { it.id }
+                        )
+                    }
+                }
+                vault.wipeSensitiveMemory(bundledBytes)
+            }
+
+            // Re-validate persisted AccessKey session cleanly across app restarts
+            val existingSession = _accessSession.value
+            if (existingSession != null) {
+                val res = dataStore.validateSession(existingSession.code, deviceId)
+                res.onSuccess { fresh ->
+                    sessionStore.saveSession(fresh)
+                    _accessSession.value = fresh
+                    _remainingSeconds.value = computeRemainingSeconds(fresh)
+                }.onFailure { err ->
+                    val msg = err.localizedMessage.orEmpty()
+                    if (msg.contains("expired", ignoreCase = true) ||
+                        msg.contains("revoked", ignoreCase = true) ||
+                        msg.contains("reset", ignoreCase = true) ||
+                        msg.contains("deleted", ignoreCase = true) ||
+                        msg.contains("no longer", ignoreCase = true)
+                    ) {
+                        handleSessionExpiredOrRevoked(msg)
+                    }
                 }
             }
         }
     }
 
-    private var lastSharedPayloadId: String? = null
+    private fun startSessionExpiryTicker() {
+        sessionTickerJob?.cancel()
+        sessionTickerJob = viewModelScope.launch {
+            while (isActive) {
+                delay(1000L)
+                val session = _accessSession.value ?: continue
+                val now = System.currentTimeMillis()
+                if (session.expiresAtMillis > 0L && now >= session.expiresAtMillis) {
+                    handleSessionExpiredOrRevoked("Access key '${session.code}' expired.")
+                    continue
+                }
+                _remainingSeconds.value = ((session.expiresAtMillis - now).coerceAtLeast(0L)) / 1000L
 
-    /**
-     * AI Auto-Recovery Supervisor: automatically keeps the 24/7 cycle running and restarts
-     * the host daemon if it ever stops unexpectedly — ONLY stops when user taps STOP or LOCK.
-     * Automatic cycle ticks and recoveries never consume additional user credits.
-     */
+                val loadedKeys = (accessKeysState.value as? UiState.Success)?.data
+                val matchingKey = loadedKeys?.firstOrNull { it.code == session.code }
+                if (matchingKey != null) {
+                    when {
+                        matchingKey.revoked -> {
+                            handleSessionExpiredOrRevoked("Access key '${session.code}' revoked by Admin.")
+                        }
+                        deviceId !in matchingKey.boundDevices -> {
+                            handleSessionExpiredOrRevoked("Device access reset by Admin.")
+                        }
+                        matchingKey.expiresAtMillis > 0L && now >= matchingKey.expiresAtMillis -> {
+                            handleSessionExpiredOrRevoked("Access key '${session.code}' expired.")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun handleSessionExpiredOrRevoked(reason: String) {
+        sessionStore.clearSession()
+        _accessSession.value = null
+        _remainingSeconds.value = 0L
+        userStoppedManually = true
+        activeRunJob?.cancel()
+        activeRunJob = null
+        _pendingRunnerPlan.value = null
+        _terminalWizardPrompt.value = null
+        localServer.stop()
+        localServer.wipeMountedPayload()
+        lastMountedSignature = null
+        _boundPort.value = 0
+        _serverActive.value = false
+        dataStore.updateConfigFields(hostRunning = false)
+        appendLocalConsole(LogLevel.WARN, LogSource.VAULT, "[ACCESS] $reason All running files stopped & logged out.")
+        _actionBanner.value = reason
+        _accessKeyFeedback.value = false to reason
+        _showAccessKeyDialog.value = true
+    }
+
+    private fun hasActiveAccessKeySession(): Boolean {
+        val s = _accessSession.value ?: return false
+        return s.expiresAtMillis <= 0L || System.currentTimeMillis() < s.expiresAtMillis
+    }
+
     private fun startAutoRecoveryWatchdog() {
         watchdogJob?.cancel()
         watchdogJob = viewModelScope.launch {
@@ -252,7 +396,7 @@ class HostViewModel(
             while (isActive) {
                 delay(4000L)
                 val cfg = (configState.value as? UiState.Success)?.data ?: continue
-                if (userStoppedManually || cfg.vaultLocked || cfg.maintenanceMode) {
+                if (userStoppedManually || cfg.vaultLocked || cfg.maintenanceMode || !hasActiveAccessKeySession()) {
                     cycleTicks = 0
                     continue
                 }
@@ -280,7 +424,7 @@ class HostViewModel(
                             appendLocalConsole(
                                 LogLevel.INFO,
                                 LogSource.HOST,
-                                "[AI-CYCLE] 24/7 sandbox active on 127.0.0.1:${_boundPort.value} (SR Guard OK)"
+                                "[AI-CYCLE] Isolated sandbox active on 127.0.0.1:${_boundPort.value} (SR Guard OK)"
                             )
                         }
                     }
@@ -292,9 +436,9 @@ class HostViewModel(
     private fun observeRuntimeSync() {
         syncRuntimeJob?.cancel()
         syncRuntimeJob = viewModelScope.launch {
-            combine(configState, filesState) { cfgState, filesSt ->
-                cfgState to filesSt
-            }.collect { (cfgState, filesSt) ->
+            combine(configState, filesState, _accessSession) { cfgState, filesSt, session ->
+                Triple(cfgState, filesSt, session)
+            }.collect { (cfgState, filesSt, session) ->
                 val cfg = (cfgState as? UiState.Success)?.data ?: return@collect
                 val files = (filesSt as? UiState.Success)?.data ?: emptyList()
 
@@ -326,7 +470,7 @@ class HostViewModel(
                 if (activeFile == null && hadMountedPayload) {
                     hadMountedPayload = false
                     lastNotifiedFileId = null
-                    runCreditCharged = false
+                    activeRunJob?.cancel()
                     _pendingRunnerPlan.value = null
                     localServer.stop()
                     localServer.wipeMountedPayload()
@@ -336,7 +480,7 @@ class HostViewModel(
                     appendLocalConsole(
                         LogLevel.WARN,
                         LogSource.CLOUD,
-                        "Active payload removed online — host stopped & RAM wiped."
+                        "Active payload removed — host stopped & RAM wiped."
                     )
                     return@collect
                 }
@@ -344,13 +488,15 @@ class HostViewModel(
                 if (activeFile != null && activeFile.id != lastNotifiedFileId && !cfg.vaultLocked) {
                     lastNotifiedFileId = activeFile.id
                     _pendingRunnerPlan.value = null
+                    _terminalWizardPrompt.value = null
                     syncFileIntoSandbox(activeFile)
-                    if (cfg.hostRunning && !cfg.maintenanceMode) {
-                        triggerAutoCycle(activeFile)
+                    if (cfg.hostRunning && !cfg.maintenanceMode && session != null) {
+                        launchAutoCycle(activeFile)
                     }
                 }
 
-                if (cfg.vaultLocked || cfg.maintenanceMode || !cfg.onlineConnected || !cfg.hostRunning) {
+                val sessionValid = session != null && (session.expiresAtMillis <= 0L || System.currentTimeMillis() < session.expiresAtMillis)
+                if (cfg.vaultLocked || cfg.maintenanceMode || !cfg.onlineConnected || !cfg.hostRunning || !sessionValid) {
                     if (localServer.isRunning) {
                         localServer.stop()
                     }
@@ -467,85 +613,633 @@ class HostViewModel(
         }
     }
 
-    private suspend fun triggerAutoCycle(file: HostedFile) {
-        val bytes = try {
-            val cipherText = dataStore.resolveCloudCiphertext(file)
-            withContext(Dispatchers.Default) {
-                vault.openInMemory(
-                    uid = currentUserId,
-                    fileId = file.id,
-                    cloudCipherBase64 = cipherText,
-                    cloudIvBase64 = file.encryptionIv
-                )
-            }
-        } catch (e: Exception) {
-            appendLocalConsole(LogLevel.ERROR, LogSource.VAULT, "Cannot read encrypted file: ${e.message}")
-            return
-        }
-
-        val policy = adminPolicy.value
-        val inventory = withContext(Dispatchers.IO) {
-            sandboxManager.syncPayloadToSandbox(
-                fileId = file.id,
-                fileName = file.fileName,
-                plainBytes = bytes,
-                autoExtractZip = policy.autoExtractZip,
-                adminAddedFiles = policy.adminAddedFiles
-            )
-        }
-        _sandboxInventory.value = inventory
-        if (inventory.isZip && policy.autoExtractZip) {
-            appendLocalConsole(
-                LogLevel.SUCCESS,
-                LogSource.VAULT,
-                "Auto-extracted ${inventory.extractedCount} safe files into ${inventory.workspacePath} (delete-protected)."
-            )
-        }
-
-        val plan = TermuxScriptRunner.analyzeFileForRunner(file.fileName, bytes)
-        _activeRunnerPlan.value = plan
-        vault.wipeSensitiveMemory(bytes)
-        _pendingRunnerPlan.value = null
-        TermuxScriptRunner.runAutoCycle(
-            plan = plan,
-            policy = policy,
-            onAutoInstallModule = { mod ->
-                if (policy.autoInstallPackages) {
-                    bootstrapper.installExtraModule(mod)
-                }
-            }
-        ) { level, source, msg ->
-            appendLocalConsole(level, source, msg)
+    private fun launchAutoCycle(file: HostedFile, flags: List<String> = emptyList()) {
+        activeRunJob?.cancel()
+        activeRunJob = viewModelScope.launch {
+            triggerAutoCycle(file, flags)
         }
     }
 
-    private suspend fun ensureAndDeductRunCredit(): Boolean {
-        if (runCreditCharged) return true
-        val cfg = currentConfig()
-        if (cfg.credits <= 0L) {
-            appendLocalConsole(
-                LogLevel.WARN,
-                LogSource.TERM,
-                "0 Credits remaining (1 Credit = 1 Run). Redeem a coupon code to continue."
-            )
-            _actionBanner.value = "0 credits left. Redeem a coupon code."
-            _redeemFeedback.value = null
-            _showRedeemDialog.value = true
-            return false
+    private suspend fun triggerAutoCycle(file: HostedFile, flags: List<String> = emptyList()) {
+        val policy = adminPolicy.value
+        val existingInv = _sandboxInventory.value
+        val inventory = if (existingInv != null && existingInv.fileId == file.id &&
+            existingInv.entryPoint?.let { sandboxManager.resolveFileInActiveOrProject(it, existingInv.projectFolder) != null } == true
+        ) {
+            existingInv
+        } else {
+            val bytes = try {
+                val cipherText = dataStore.resolveCloudCiphertext(file)
+                withContext(Dispatchers.Default) {
+                    vault.openInMemory(
+                        uid = currentUserId,
+                        fileId = file.id,
+                        cloudCipherBase64 = cipherText,
+                        cloudIvBase64 = file.encryptionIv
+                    )
+                }
+            } catch (e: Exception) {
+                appendLocalConsole(LogLevel.ERROR, LogSource.VAULT, "Cannot read encrypted file: ${e.message}")
+                return
+            }
+
+            try {
+                val synced = withContext(Dispatchers.IO) {
+                    sandboxManager.syncPayloadToSandbox(
+                        fileId = file.id,
+                        fileName = file.fileName,
+                        plainBytes = bytes,
+                        autoExtractZip = policy.autoExtractZip,
+                        adminAddedFiles = policy.adminAddedFiles
+                    )
+                }
+                _sandboxInventory.value = synced
+                _activeRunnerPlan.value = withContext(Dispatchers.Default) {
+                    TermuxScriptRunner.analyzeFileForRunner(file.fileName, bytes)
+                }
+                synced
+            } finally {
+                vault.wipeSensitiveMemory(bytes)
+            }
         }
-        val remaining = (cfg.credits - 1L).coerceAtLeast(0L)
-        val res = dataStore.updateConfigFields(credits = remaining)
-        if (res.isFailure) {
-            _actionBanner.value = res.exceptionOrNull()?.localizedMessage ?: "Failed to reserve run credit"
-            return false
-        }
-        runCreditCharged = true
-        appendLocalConsole(
-            LogLevel.INFO,
-            LogSource.TERM,
-            "Credit used (-1 CR). Remaining balance: $remaining CR."
+
+        val entryRel = inventory.entryPoint ?: file.fileName
+        executeTermuxScriptInFolder(
+            targetScriptRel = entryRel,
+            projectFolder = inventory.projectFolder,
+            flags = flags,
+            announceFolder = true
         )
+    }
+
+    private suspend fun executeTermuxScriptInFolder(
+        targetScriptRel: String,
+        projectFolder: String,
+        flags: List<String> = emptyList(),
+        announceFolder: Boolean = true
+    ) {
+        val policy = adminPolicy.value
+        val resolvedFolder = projectFolder.ifBlank {
+            targetScriptRel.substringBeforeLast('/', "")
+        }
+        if (resolvedFolder.isNotBlank()) {
+            sandboxManager.enterProjectDirectory(resolvedFolder)
+        }
+        val promptDir = sandboxManager.getCurrentPromptDir()
+        val scriptFileName = targetScriptRel.substringAfterLast('/')
+        val flagSuffix = if (flags.isEmpty()) "" else " " + flags.joinToString(" ")
+
+        _pendingRunnerPlan.value = null
+        _terminalWizardPrompt.value = null
+
+        if (announceFolder && resolvedFolder.isNotBlank()) {
+            appendRawTermux("${MainPyTermuxExecutor.NEO.SLATE}$promptDir \$ cd ${resolvedFolder.substringAfterLast('/')} # ${sandboxManager.currentWorkspaceDir.name}${MainPyTermuxExecutor.NEO.R}")
+        }
+
+        // Install/verify requirements.txt from inside the single project folder
+        val reqText = withContext(Dispatchers.IO) {
+            sandboxManager.readFullTextFile("requirements.txt", resolvedFolder)
+        }
+        if (!reqText.isNullOrBlank() && policy.autoInstallPackages) {
+            val reqPathLabel = if (resolvedFolder.isNotBlank()) "$resolvedFolder/requirements.txt" else "requirements.txt"
+            appendRawTermux("${MainPyTermuxExecutor.NEO.EMERALD}$promptDir \$ pip install -r requirements.txt${MainPyTermuxExecutor.NEO.R}")
+            val installedMods = bootstrapper.installFromRequirementsText(reqText, reqPathLabel) { line ->
+                appendRawTermux(line)
+            }
+            installedMods.forEach { bootstrapper.installExtraModule(it) }
+        }
+
+        val scriptContent = withContext(Dispatchers.IO) {
+            sandboxManager.readFullTextFile(targetScriptRel, resolvedFolder)
+        }
+        if (scriptContent == null) {
+            appendLocalConsole(LogLevel.ERROR, LogSource.TERM, "python3: can't open file '$scriptFileName': [Errno 2] No such file in $promptDir")
+            return
+        }
+
+        val isPython = scriptFileName.endsWith(".py", ignoreCase = true)
+        val cmdBin = if (isPython) "python3" else "bash"
+        appendRawTermux("${MainPyTermuxExecutor.NEO.EMERALD}$promptDir \$ $cmdBin $scriptFileName$flagSuffix${MainPyTermuxExecutor.NEO.R}")
+        delay(60)
+
+        if (MainPyTermuxExecutor.isMainPyRankGloryScript(scriptContent)) {
+            startMainPyInteractiveSession(
+                projectFolder = resolvedFolder,
+                flags = flags,
+                policy = policy
+            )
+            return
+        }
+
+        // Generic uploaded script interactive execution
+        val plan = withContext(Dispatchers.Default) {
+            TermuxScriptRunner.analyzeFileForRunner(targetScriptRel, scriptContent.toByteArray(Charsets.UTF_8))
+        }
+        _activeRunnerPlan.value = plan
+        for (mod in plan.requiredModules) {
+            if (policy.autoInstallPackages) {
+                bootstrapper.installExtraModule(mod)
+            }
+        }
+
+        val steps = TermuxScriptRunner.buildInteractiveSteps(plan, policy)
+        genericPendingPlan = plan
+        genericPendingSteps = steps
+        genericPendingStepIdx = 0
+        genericPendingAnswers.clear()
+        advanceGenericInteractiveSteps(policy)
+    }
+
+    private suspend fun startMainPyInteractiveSession(
+        projectFolder: String,
+        flags: List<String>,
+        policy: AdminPayloadPolicy
+    ) {
+        val gloryVal = withContext(Dispatchers.IO) {
+            MainPyTermuxExecutor.readGloryCount(sandboxManager, projectFolder)
+        }
+        MainPyTermuxExecutor.buildMiniBannerLines(gloryVal, "OB55").forEach {
+            appendRawTermux(it)
+        }
+
+        if (flags.any { it.equals("--autoload", ignoreCase = true) }) {
+            appendRawTermux(MainPyTermuxExecutor.okLine("Autoload mode (--autoload) reading accounts.json..."))
+            bootMainPyExistingAccounts(projectFolder)
+            return
+        }
+
+        presentMainPyStep1LaunchMode(projectFolder, policy)
+    }
+
+    private suspend fun presentMainPyStep1LaunchMode(
+        projectFolder: String,
+        policy: AdminPayloadPolicy
+    ) {
+        val n = MainPyTermuxExecutor.NEO
+        val boxLines = MainPyTermuxExecutor.buildMiniBoxLines(
+            title = "01 · LAUNCH MODE",
+            rows = listOf(
+                "${n.EMERALD}${n.B}◆ 1${n.R}  Create ${n.EMERALD}${n.B}4${n.R} Verified Accounts  ${n.SLATE}(1 BR Squad)${n.R}",
+                "${n.CYAN}${n.B}◆ 2${n.R}  Create ${n.CYAN}${n.B}8${n.R} Verified Accounts  ${n.SLATE}(2 BR Squads)${n.R}",
+                "${n.GOLD}${n.B}◆ 3${n.R}  ${n.GOLD}Skip${n.R} & Load ${n.AMBER}accounts.json${n.R}"
+            ),
+            color = n.CYAN
+        )
+        boxLines.forEach { appendRawTermux(it) }
+
+        val lockedOpt = MainPyTermuxExecutor.resolveLockedLaunchMode(policy)
+        if (lockedOpt != null) {
+            appendRawTermux(
+                MainPyTermuxExecutor.askPromptLine("Select option (1 / 2 / 3) :", lockedOpt, isAdminLocked = true)
+            )
+            delay(80)
+            handleMainPyStep1Input(lockedOpt, projectFolder, policy, fromAutoLock = true)
+        } else {
+            appendRawTermux(MainPyTermuxExecutor.askPromptLine("Select option (1 / 2 / 3) :"))
+            _terminalWizardPrompt.value = TerminalWizardPrompt(
+                stepId = WizardStepId.LAUNCH_MODE,
+                boxTitle = "01 · LAUNCH MODE",
+                askPrompt = "Select option (1 / 2 / 3) :",
+                defaultValue = "3",
+                choices = listOf(
+                    TerminalWizardChoice("1", "1 · 4 Accounts"),
+                    TerminalWizardChoice("2", "2 · 8 Accounts"),
+                    TerminalWizardChoice("3", "3 · Load accounts.json")
+                )
+            )
+        }
+    }
+
+    private suspend fun handleMainPyStep1Input(
+        choice: String,
+        projectFolder: String,
+        policy: AdminPayloadPolicy,
+        fromAutoLock: Boolean = false
+    ) {
+        when (choice.trim()) {
+            "1" -> {
+                wizardPendingAccountTotal = 4
+                presentMainPyStep2ServerRegion(projectFolder, policy)
+            }
+            "2" -> {
+                wizardPendingAccountTotal = 8
+                presentMainPyStep2ServerRegion(projectFolder, policy)
+            }
+            "3" -> {
+                val ok = bootMainPyExistingAccounts(projectFolder)
+                if (!ok) {
+                    if (fromAutoLock) {
+                        appendRawTermux(MainPyTermuxExecutor.warnLine("Falling back to manual selection."))
+                    }
+                    _terminalWizardPrompt.value = TerminalWizardPrompt(
+                        stepId = WizardStepId.LAUNCH_MODE,
+                        boxTitle = "01 · LAUNCH MODE",
+                        askPrompt = "Select option (1 / 2 / 3) :",
+                        choices = listOf(
+                            TerminalWizardChoice("1", "1 · 4 Accounts"),
+                            TerminalWizardChoice("2", "2 · 8 Accounts"),
+                            TerminalWizardChoice("3", "3 · Load accounts.json")
+                        )
+                    )
+                }
+            }
+            else -> {
+                appendRawTermux(MainPyTermuxExecutor.warnLine("Invalid choice! Enter 1, 2, or 3."))
+            }
+        }
+    }
+
+    private suspend fun presentMainPyStep2ServerRegion(
+        projectFolder: String,
+        policy: AdminPayloadPolicy
+    ) {
+        val n = MainPyTermuxExecutor.NEO
+        MainPyTermuxExecutor.buildMiniBoxLines(
+            title = "02 · SERVER REGION",
+            rows = listOf(
+                "${n.EMERALD}${n.B}◆ 1${n.R}  ${n.ICE}${n.B}Bangladesh${n.R}   ${n.SLATE}▸ BD Server${n.R}",
+                "${n.CYAN}${n.B}◆ 2${n.R}  ${n.ICE}${n.B}India${n.R}        ${n.SLATE}▸ IND Server${n.R}"
+            ),
+            color = n.VIOLET
+        ).forEach { appendRawTermux(it) }
+
+        val lockedRegion = MainPyTermuxExecutor.resolveLockedServerRegion(policy)
+        if (lockedRegion != null) {
+            appendRawTermux(
+                MainPyTermuxExecutor.askPromptLine("Choose Server (1 / 2) :", lockedRegion, isAdminLocked = true)
+            )
+            delay(80)
+            wizardPendingRegion = if (lockedRegion == "2") "IND" else "BD"
+            presentMainPyStep3GuildId(projectFolder, policy)
+        } else {
+            appendRawTermux(MainPyTermuxExecutor.askPromptLine("Choose Server (1 / 2) :"))
+            _terminalWizardPrompt.value = TerminalWizardPrompt(
+                stepId = WizardStepId.SERVER_REGION,
+                boxTitle = "02 · SERVER REGION",
+                askPrompt = "Choose Server (1 / 2) :",
+                defaultValue = "1",
+                choices = listOf(
+                    TerminalWizardChoice("1", "1 · Bangladesh (BD)"),
+                    TerminalWizardChoice("2", "2 · India (IND)")
+                )
+            )
+        }
+    }
+
+    private suspend fun presentMainPyStep3GuildId(
+        projectFolder: String,
+        policy: AdminPayloadPolicy
+    ) {
+        val n = MainPyTermuxExecutor.NEO
+        MainPyTermuxExecutor.buildMiniBoxLines(
+            title = "03 · GUILD AUTO-JOIN",
+            rows = listOf(
+                "${n.SLATE}Enter numeric Guild ID or 0 to skip.${n.R}"
+            ),
+            color = n.TEAL
+        ).forEach { appendRawTermux(it) }
+
+        val lockedGuild = MainPyTermuxExecutor.resolveLockedGuildId(policy)
+        if (lockedGuild != null) {
+            appendRawTermux(
+                MainPyTermuxExecutor.askPromptLine("Guild ID (0 to skip) :", lockedGuild, isAdminLocked = true)
+            )
+            delay(80)
+            executeMainPyAccountCreationFlow(
+                total = wizardPendingAccountTotal,
+                region = wizardPendingRegion,
+                clanId = lockedGuild.takeIf { it != "0" && it.isNotBlank() },
+                projectFolder = projectFolder
+            )
+        } else {
+            appendRawTermux(MainPyTermuxExecutor.askPromptLine("Guild ID (0 to skip) :"))
+            _terminalWizardPrompt.value = TerminalWizardPrompt(
+                stepId = WizardStepId.GUILD_ID,
+                boxTitle = "03 · GUILD AUTO-JOIN",
+                askPrompt = "Guild ID (0 to skip) :",
+                defaultValue = "0",
+                choices = listOf(
+                    TerminalWizardChoice("0", "0 · Skip Guild")
+                )
+            )
+        }
+    }
+
+    private suspend fun bootMainPyExistingAccounts(projectFolder: String): Boolean {
+        val rawAccounts = withContext(Dispatchers.IO) {
+            sandboxManager.readFullTextFile("accounts.json", projectFolder)
+        }
+        val accounts = MainPyTermuxExecutor.loadAccountsFromJson(rawAccounts.orEmpty())
+        if (accounts.isEmpty()) {
+            appendRawTermux(MainPyTermuxExecutor.warnLine("No valid accounts found in accounts.json!"))
+            appendRawTermux(MainPyTermuxExecutor.warnLine("Please choose [1] for 4 or [2] for 8 new accounts."))
+            return false
+        }
+
+        _terminalWizardPrompt.value = null
+        val n = MainPyTermuxExecutor.NEO
+        appendRawTermux(
+            MainPyTermuxExecutor.okLine(
+                "Loaded ${n.EMERALD}${accounts.size}${n.ICE} account(s) from ${n.AMBER}accounts.json${n.ICE}! Launching squads..."
+            )
+        )
+        delay(80)
+
+        val squads = ((accounts.size + 3) / 4).coerceAtLeast(1)
+        val ts = timeFormat.format(Date())
+        MainPyTermuxExecutor.buildMiniStatusBox(
+            tag = "SQUAD BOOT",
+            msg = "Launching ${accounts.size} bot(s) -> $squads BR Squad(s)",
+            timeStr = ts,
+            color = n.CYAN
+        ).forEach { appendRawTermux(it) }
+
+        val previewRows = accounts.take(8).mapIndexed { idx, acc ->
+            val sq = (idx / 4) + 1
+            val clanTag = if (acc.clanId.isNotBlank()) "G:${acc.clanId}" else acc.region
+            "${n.EMERALD}[S$sq]${n.R} ${n.ICE}${acc.name.take(12).padEnd(12)}${n.R} ${n.CYAN}${acc.uid}${n.R} ${n.SLATE}$clanTag${n.R}"
+        }.toMutableList()
+        if (accounts.size > 8) {
+            previewRows.add("${n.SLATE}+${accounts.size - 8} more bot worker(s) active in accounts.json${n.R}")
+        }
+        MainPyTermuxExecutor.buildMiniBoxLines(
+            title = "LOADED ACCOUNTS (${accounts.size})",
+            rows = previewRows,
+            color = n.EMERALD
+        ).forEach { appendRawTermux(it) }
+
+        appendRawTermux(MainPyTermuxExecutor.buildPrintRule("SR24 LIVE FEED · ALL SYSTEMS ONLINE", n.EMERALD))
+        markServerRunningLive()
+        _selectedRouteLabel.value = "${accounts.size} Bots ($squads Squads)"
         return true
+    }
+
+    private suspend fun executeMainPyAccountCreationFlow(
+        total: Int,
+        region: String,
+        clanId: String?,
+        projectFolder: String
+    ) {
+        _terminalWizardPrompt.value = null
+        val n = MainPyTermuxExecutor.NEO
+        appendRawTermux(MainPyTermuxExecutor.okLine("Checking live game version for ${n.CYAN}$region${n.ICE}..."))
+        val vc = MainPyTermuxExecutor.checkLiveGameVersion(region)
+        appendRawTermux(
+            MainPyTermuxExecutor.okLine(
+                "Version: ${n.EMERALD}${vc.releaseVersion}${n.ICE} | Client: ${n.CYAN}${vc.remoteVersion}${n.ICE} (${vc.statusDetail})"
+            )
+        )
+
+        MainPyTermuxExecutor.buildMiniBoxLines(
+            title = "CREATING $total VERIFIED $region ACCOUNTS",
+            rows = listOf(
+                "${n.CYAN}Server${n.R}   : ${n.EMERALD}$region (${vc.releaseVersion}/${vc.remoteVersion})${n.R}",
+                "${n.CYAN}Verify${n.R}   : ${n.ICE}ChooseRegion + GetLoginData${n.R}",
+                "${n.CYAN}Auto${n.R}     : ${n.GOLD}Bio · Banner · Homer${n.R}",
+                "${n.CYAN}Guild ID${n.R} : ${n.GOLD}${clanId ?: "Skipped"}${n.R}"
+            ),
+            color = n.VIOLET
+        ).forEach { appendRawTermux(it) }
+
+        val attempt = MainPyTermuxExecutor.probeGuestRegisterApi(region, vc)
+        if (attempt.createdUid != null) {
+            appendRawTermux(
+                MainPyTermuxExecutor.okLine(
+                    "Garena OAuth accepted UID ${n.EMERALD}${attempt.createdUid}${n.R} (${attempt.message})"
+                )
+            )
+            // Update local isolated accounts.json if a live registration succeeded
+            val existingRaw = withContext(Dispatchers.IO) {
+                sandboxManager.readFullTextFile("accounts.json", projectFolder)
+            }.orEmpty()
+            val updatedArr = runCatching { org.json.JSONArray(existingRaw) }.getOrElse { org.json.JSONArray() }
+            val entry = org.json.JSONObject().apply {
+                put("uid", attempt.createdUid)
+                put("password", attempt.password)
+                put("account_id", attempt.createdUid)
+                put("name", "SR24_${attempt.createdUid.takeLast(4)}")
+                put("region", region)
+                put("server", if (region == "IND") "INDIA" else "BANGLADESH")
+                put("level", 1)
+                if (!clanId.isNullOrBlank()) put("clan_id", clanId)
+                put("date_created", SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date()))
+            }
+            updatedArr.put(entry)
+            withContext(Dispatchers.IO) {
+                sandboxManager.writeFileInProject("accounts.json", updatedArr.toString(2), projectFolder)
+            }
+            appendRawTermux(MainPyTermuxExecutor.okLine("Saved UID ${attempt.createdUid} to $projectFolder/accounts.json"))
+            appendRawTermux(MainPyTermuxExecutor.buildPrintRule("SR24 LIVE FEED · ALL SYSTEMS ONLINE", n.EMERALD))
+            markServerRunningLive()
+        } else {
+            appendRawTermux(
+                MainPyTermuxExecutor.errLine(
+                    "Registration blocked/failed: ${attempt.message}"
+                )
+            )
+            appendRawTermux(
+                MainPyTermuxExecutor.warnLine(
+                    "No fake accounts generated. Choose [3] to boot verified accounts in accounts.json."
+                )
+            )
+            _terminalWizardPrompt.value = TerminalWizardPrompt(
+                stepId = WizardStepId.LAUNCH_MODE,
+                boxTitle = "01 · LAUNCH MODE",
+                askPrompt = "Select option (1 / 2 / 3) :",
+                defaultValue = "3",
+                choices = listOf(
+                    TerminalWizardChoice("3", "3 · Boot accounts.json"),
+                    TerminalWizardChoice("1", "1 · Retry 4 Accounts")
+                )
+            )
+        }
+    }
+
+    private suspend fun advanceGenericInteractiveSteps(policy: AdminPayloadPolicy) {
+        val plan = genericPendingPlan ?: return
+        while (genericPendingStepIdx < genericPendingSteps.size) {
+            val step = genericPendingSteps[genericPendingStepIdx]
+            if (step.isLocked) {
+                val valToUse = step.currentLockedValue.ifBlank {
+                    step.options.firstOrNull()?.number ?: policy.lockedIdentityValue.ifBlank { "SR" }
+                }
+                genericPendingAnswers[step.keyword] = valToUse
+                appendRawTermux(
+                    MainPyTermuxExecutor.askPromptLine(step.promptLine, valToUse, isAdminLocked = true)
+                )
+                genericPendingStepIdx++
+                delay(45)
+            } else {
+                appendRawTermux(MainPyTermuxExecutor.askPromptLine(step.promptLine))
+                _terminalWizardPrompt.value = TerminalWizardPrompt(
+                    stepId = WizardStepId.GENERIC_STEP,
+                    boxTitle = plan.fileName.substringAfterLast('/'),
+                    askPrompt = step.promptLine,
+                    defaultValue = step.options.firstOrNull()?.number.orEmpty(),
+                    choices = step.options.map { TerminalWizardChoice(it.number, "[${it.number}] ${it.label}") }
+                )
+                return
+            }
+        }
+        _terminalWizardPrompt.value = null
+        val identityVal = genericPendingAnswers["identity"] ?: policy.lockedIdentityValue.ifBlank { "SR" }
+        TermuxScriptRunner.renderEchoOutputs(plan, identityVal).forEach { echoLine ->
+            appendRawTermux(MainPyTermuxExecutor.okLine(echoLine))
+        }
+        appendRawTermux(
+            MainPyTermuxExecutor.buildPrintRule("${plan.fileName.substringAfterLast('/')} LIVE ($identityVal)", MainPyTermuxExecutor.NEO.EMERALD)
+        )
+        markServerRunningLive()
+    }
+
+    private suspend fun markServerRunningLive() {
+        dataStore.updateConfigFields(
+            onlineConnected = true,
+            hostRunning = true,
+            autoInstalled = true
+        )
+    }
+
+    fun submitTerminalWizardAnswer(rawInput: String) {
+        val prompt = _terminalWizardPrompt.value ?: return
+        val ans = rawInput.trim().ifBlank { prompt.defaultValue }
+        val cfg = currentConfig()
+        if (cfg.maintenanceMode) {
+            blockForMaintenance("Input")
+            return
+        }
+        if (!ensureAccessKeyOrPrompt("EXEC")) return
+
+        val folder = _sandboxInventory.value?.projectFolder.orEmpty()
+        val policy = adminPolicy.value
+
+        activeRunJob?.cancel()
+        activeRunJob = viewModelScope.launch {
+            val shown = ans.ifBlank { "<ENTER>" }
+            appendRawTermux("  ${MainPyTermuxExecutor.NEO.SLATE}> $shown${MainPyTermuxExecutor.NEO.R}")
+            when (prompt.stepId) {
+                WizardStepId.LAUNCH_MODE -> {
+                    when (ans) {
+                        "1", "2", "3" -> {
+                            _terminalWizardPrompt.value = null
+                            handleMainPyStep1Input(ans, folder, policy)
+                        }
+                        else -> {
+                            appendRawTermux(MainPyTermuxExecutor.warnLine("Invalid choice '$ans'! Enter 1, 2, or 3."))
+                        }
+                    }
+                }
+                WizardStepId.SERVER_REGION -> {
+                    val norm = when (ans.uppercase(Locale.US)) {
+                        "1", "BD", "BANGLADESH" -> "1"
+                        "2", "IND", "IN", "INDIA" -> "2"
+                        else -> ""
+                    }
+                    if (norm.isEmpty()) {
+                        appendRawTermux(MainPyTermuxExecutor.warnLine("Please enter 1 (BD) or 2 (IND)."))
+                    } else {
+                        _terminalWizardPrompt.value = null
+                        wizardPendingRegion = if (norm == "2") "IND" else "BD"
+                        presentMainPyStep3GuildId(folder, policy)
+                    }
+                }
+                WizardStepId.GUILD_ID -> {
+                    val clean = ans.trim()
+                    if (clean.isEmpty() || clean == "0") {
+                        _terminalWizardPrompt.value = null
+                        executeMainPyAccountCreationFlow(wizardPendingAccountTotal, wizardPendingRegion, null, folder)
+                    } else if (clean.all { it.isDigit() }) {
+                        _terminalWizardPrompt.value = null
+                        executeMainPyAccountCreationFlow(wizardPendingAccountTotal, wizardPendingRegion, clean, folder)
+                    } else {
+                        appendRawTermux(MainPyTermuxExecutor.warnLine("Guild ID must contain numbers only (or 0 to skip)!"))
+                    }
+                }
+                WizardStepId.GENERIC_STEP -> {
+                    val curStep = genericPendingSteps.getOrNull(genericPendingStepIdx)
+                    if (curStep != null) {
+                        genericPendingAnswers[curStep.keyword] = ans
+                        genericPendingStepIdx++
+                    }
+                    _terminalWizardPrompt.value = null
+                    advanceGenericInteractiveSteps(policy)
+                }
+            }
+        }
+    }
+
+    private fun ensureAccessKeyOrPrompt(actionLabel: String): Boolean {
+        if (hasActiveAccessKeySession()) return true
+        appendLocalConsole(
+            LogLevel.SEC,
+            LogSource.VAULT,
+            "[$actionLabel] Access Key required. Enter an active Access Key to run."
+        )
+        _accessKeyFeedback.value = null
+        _showAccessKeyDialog.value = true
+        return false
+    }
+
+    fun openAccessKeyDialog() {
+        _accessKeyFeedback.value = null
+        _showAccessKeyDialog.value = true
+    }
+
+    fun dismissAccessKeyDialog() {
+        _accessKeyFeedback.value = null
+        _showAccessKeyDialog.value = false
+    }
+
+    fun dismissTelegramPrompt() {
+        _showTelegramPrompt.value = false
+    }
+
+    fun submitAccessKey(rawInput: String) {
+        val cleaned = rawInput.trim().uppercase()
+        if (cleaned.isEmpty()) return
+
+        // Secret hidden Admin trigger: never logged, never echoed
+        if (cleaned == SECRET_ADMIN_ACCESS_KEY) {
+            _accessKeyFeedback.value = null
+            _showAccessKeyDialog.value = false
+            openAdminPanel()
+            return
+        }
+
+        _accessKeyFeedback.value = null
+        viewModelScope.launch {
+            dataStore.ensureDefaultConfig()
+            val res = dataStore.activateAccessKey(cleaned, deviceId)
+            res.onSuccess { session ->
+                sessionStore.saveSession(session)
+                _accessSession.value = session
+                _remainingSeconds.value = computeRemainingSeconds(session)
+                _showAccessKeyDialog.value = false
+                _accessKeyFeedback.value = null
+                val limitStr = if (session.maxDevices == 0L) "∞" else session.maxDevices.toString()
+                appendLocalConsole(
+                    LogLevel.SUCCESS,
+                    LogSource.VAULT,
+                    "[ACCESS] Key '${session.code}' authenticated on device (${session.boundDevicesCount}/$limitStr)."
+                )
+                _actionBanner.value = "Access key active (${formatDurationShort(session.durationMinutes)})."
+
+                val cfg = currentConfig()
+                if (cfg.maintenanceMode) {
+                    maybeTriggerTelegramPrompt()
+                }
+            }.onFailure { err ->
+                val msg = err.localizedMessage ?: "Invalid or expired access key"
+                _accessKeyFeedback.value = false to msg
+                _actionBanner.value = msg
+            }
+        }
+    }
+
+    fun logoutAccessKey() {
+        viewModelScope.launch {
+            handleSessionExpiredOrRevoked("Logged out from Access Key session.")
+        }
     }
 
     fun runAutoBootstrap(forceReinstall: Boolean = false, silent: Boolean = false) {
@@ -583,6 +1277,7 @@ class HostViewModel(
             blockForMaintenance("Option selection")
             return
         }
+        if (!ensureAccessKeyOrPrompt("Option")) return
         val plan = _pendingRunnerPlan.value ?: return
         val chosen = plan.menuOptions.firstOrNull { it.number == optionNumber.trim() }
             ?: run {
@@ -595,10 +1290,7 @@ class HostViewModel(
             }
 
         userStoppedManually = false
-
         viewModelScope.launch {
-            if (!ensureAndDeductRunCredit()) return@launch
-
             _pendingRunnerPlan.value = null
             _selectedRouteLabel.value = chosen.label
             TermuxScriptRunner.completeWithChoice(plan, chosen) { level, source, msg ->
@@ -675,15 +1367,14 @@ class HostViewModel(
             appendLocalConsole(LogLevel.SEC, LogSource.VAULT, "Start blocked: vault is locked.")
             return
         }
+        if (!ensureAccessKeyOrPrompt("START")) return
+
         userStoppedManually = false
         viewModelScope.launch {
             dataStore.ensureDefaultConfig()
             val refreshedCfg = currentConfig()
-            if (!refreshedCfg.hostRunning && !ensureAndDeductRunCredit()) {
-                return@launch
-            }
 
-            appendLocalConsole(LogLevel.INFO, LogSource.HOST, "Starting SR TermHost sandbox on port ${refreshedCfg.hostPort}...")
+            appendLocalConsole(LogLevel.INFO, LogSource.HOST, "Starting isolated device runtime on port ${refreshedCfg.hostPort}...")
             if (adminPolicy.value.autoInstallPackages && !_packages.value.all { it.installed }) {
                 val pkgs = bootstrapper.runAutoInstall(LOCKED_OPERATOR, forceReinstall = false) { level, source, msg ->
                     appendLocalConsole(level, source, msg)
@@ -701,7 +1392,7 @@ class HostViewModel(
                 mountAndStartServer(refreshedCfg.copy(onlineConnected = true, hostRunning = true), activeFile)
                 lastMountedSignature = "${activeFile.id}:${activeFile.sha256Hash}:${refreshedCfg.hostPort}"
                 if (adminPolicy.value.autoStartCycle) {
-                    triggerAutoCycle(activeFile)
+                    launchAutoCycle(activeFile)
                 }
             } else {
                 val port = if (localServer.isRunning) localServer.boundPort else localServer.start(refreshedCfg.hostPort.toInt())
@@ -727,13 +1418,13 @@ class HostViewModel(
             appendLocalConsole(
                 LogLevel.SUCCESS,
                 LogSource.HOST,
-                "[STARTED] ● LIVE on 127.0.0.1:$livePort — 24/7 Auto-Cycle & AI Guard ON."
+                "[STARTED] ● LIVE on 127.0.0.1:$livePort — Isolated Device Workspace Active."
             )
             adminPolicy.value.customStartupNote.takeIf { it.isNotBlank() }?.let { note ->
                 appendLocalConsole(LogLevel.INFO, LogSource.TERM, "[SR-NOTE] $note")
             }
             _actionBanner.value = "Started & LIVE on port $livePort"
-            dataStore.appendLog(LogLevel.SUCCESS, LogSource.HOST, "Auto-cycle daemon started on port $livePort.")
+            dataStore.appendLog(LogLevel.SUCCESS, LogSource.HOST, "Daemon started on port $livePort.")
         }
     }
 
@@ -748,9 +1439,11 @@ class HostViewModel(
             return
         }
         userStoppedManually = true
-        runCreditCharged = false
+        activeRunJob?.cancel()
+        activeRunJob = null
         viewModelScope.launch {
             _pendingRunnerPlan.value = null
+            _terminalWizardPrompt.value = null
             localServer.stop()
             localServer.wipeMountedPayload()
             lastMountedSignature = null
@@ -779,12 +1472,12 @@ class HostViewModel(
             _actionBanner.value = "Unlock vault first to restart host."
             return
         }
+        if (!ensureAccessKeyOrPrompt("RESTART")) return
+
         userStoppedManually = false
+        activeRunJob?.cancel()
         viewModelScope.launch {
-            if (!cfg.hostRunning && !ensureAndDeductRunCredit()) {
-                return@launch
-            }
-            appendLocalConsole(LogLevel.INFO, LogSource.HOST, "Restarting SR TermHost 24/7 auto-cycle...")
+            appendLocalConsole(LogLevel.INFO, LogSource.HOST, "Restarting SR TermHost isolated 24/7 cycle...")
             localServer.stop()
             localServer.wipeMountedPayload()
             lastMountedSignature = null
@@ -812,7 +1505,7 @@ class HostViewModel(
                 mountAndStartServer(cfg.copy(onlineConnected = true, hostRunning = true), activeFile)
                 lastMountedSignature = "${activeFile.id}:${activeFile.sha256Hash}:${cfg.hostPort}"
                 if (adminPolicy.value.autoStartCycle) {
-                    triggerAutoCycle(activeFile)
+                    launchAutoCycle(activeFile)
                 }
             } else {
                 val port = localServer.start(cfg.hostPort.toInt())
@@ -833,9 +1526,10 @@ class HostViewModel(
             return
         }
         userStoppedManually = true
-        runCreditCharged = false
+        activeRunJob?.cancel()
         viewModelScope.launch {
             _pendingRunnerPlan.value = null
+            _terminalWizardPrompt.value = null
             localServer.vaultLocked = true
             localServer.stop()
             localServer.wipeMountedPayload()
@@ -861,18 +1555,14 @@ class HostViewModel(
             return false
         }
         viewModelScope.launch {
-            if (autoResumeHost && !ensureAndDeductRunCredit()) {
-                localServer.vaultLocked = false
-                dataStore.updateConfigFields(vaultLocked = false, hostRunning = false)
-                return@launch
-            }
-            if (autoResumeHost) {
+            val canResume = autoResumeHost && hasActiveAccessKeySession()
+            if (canResume) {
                 userStoppedManually = false
             }
             localServer.vaultLocked = false
             val res = dataStore.updateConfigFields(
                 vaultLocked = false,
-                hostRunning = if (autoResumeHost) true else null
+                hostRunning = if (canResume) true else null
             )
             if (res.isSuccess) {
                 appendLocalConsole(LogLevel.SUCCESS, LogSource.VAULT, "Vault unlocked by operator SR.")
@@ -913,6 +1603,7 @@ class HostViewModel(
             localServer.maintenanceMode = enabled
             if (enabled) {
                 userStoppedManually = true
+                activeRunJob?.cancel()
                 localServer.stop()
                 localServer.wipeMountedPayload()
                 lastMountedSignature = null
@@ -924,11 +1615,11 @@ class HostViewModel(
                 hostRunning = if (enabled) false else null
             )
             if (res.isSuccess) {
-                val label = if (enabled) "LOCKED (Admin 1298 Only)" else "DISABLED (Users Active)"
+                val label = if (enabled) "LOCKED (Admin Only)" else "DISABLED (Users Active)"
                 appendLocalConsole(LogLevel.WARN, LogSource.MAINT, "Admin Maintenance Mode -> $label")
                 dataStore.appendLog(LogLevel.WARN, LogSource.MAINT, "Admin Maintenance mode $label")
                 _actionBanner.value = if (enabled) {
-                    "Maintenance Mode ON — only Admin (1298) active."
+                    "Maintenance Mode ON — Admin control only."
                 } else {
                     "Maintenance Mode OFF — user controls restored."
                 }
@@ -961,6 +1652,34 @@ class HostViewModel(
         }
     }
 
+    fun updateTelegramMaintenanceConfig(
+        telegramUrl: String,
+        telegramPromptEnabled: Boolean
+    ) {
+        val cleanUrl = telegramUrl.trim().take(200)
+        policyStore.update { cur ->
+            cur.copy(
+                telegramChannelUrl = cleanUrl,
+                telegramPromptEnabled = telegramPromptEnabled
+            )
+        }
+        viewModelScope.launch {
+            val res = dataStore.updateConfigFields(
+                telegramChannelUrl = cleanUrl,
+                telegramPromptEnabled = telegramPromptEnabled
+            )
+            if (res.isSuccess) {
+                _actionBanner.value = if (telegramPromptEnabled && cleanUrl.isNotBlank()) {
+                    "Telegram maintenance prompt ENABLED."
+                } else {
+                    "Telegram maintenance prompt updated."
+                }
+            } else {
+                _actionBanner.value = res.exceptionOrNull()?.localizedMessage ?: "Failed to update Telegram settings"
+            }
+        }
+    }
+
     fun probeLiveHost() {
         viewModelScope.launch {
             val result = localServer.probeEndpoint()
@@ -979,29 +1698,22 @@ class HostViewModel(
         }
     }
 
-    // --- Hidden Admin Panel, Preview & Policy, Gemini AI & Coupon Operations ---
+    // --- Admin Panel, Preview Lock Controls, Gemini AI & Access Key Operations ---
+
+    private fun openAdminPanel() {
+        _showAdminPanel.value = true
+        viewModelScope.launch {
+            val active = currentFiles().firstOrNull { it.id == currentConfig().activeFileId }
+                ?: currentFiles().firstOrNull { it.active }
+                ?: currentFiles().firstOrNull()
+            if (active != null && (_sandboxInventory.value?.fileId != active.id || _activeRunnerPlan.value == null)) {
+                syncFileIntoSandbox(active)
+            }
+        }
+    }
 
     fun dismissAdminPanel() {
         _showAdminPanel.value = false
-    }
-
-    fun openRedeemDialog() {
-        val cfg = currentConfig()
-        if (cfg.maintenanceMode) {
-            blockForMaintenance("Coupon Redeem")
-            return
-        }
-        if (!adminPolicy.value.allowUserRedeem) {
-            blockForPolicy("Coupon Redeem locked by Admin policy.")
-            return
-        }
-        _redeemFeedback.value = null
-        _showRedeemDialog.value = true
-    }
-
-    fun dismissRedeemDialog() {
-        _redeemFeedback.value = null
-        _showRedeemDialog.value = false
     }
 
     fun clearConsoleLogs() {
@@ -1010,6 +1722,65 @@ class HostViewModel(
 
     fun updateAdminPolicy(transform: (AdminPayloadPolicy) -> AdminPayloadPolicy) {
         policyStore.update(transform)
+    }
+
+    fun lockPreviewStep(step: PreviewInteractiveStep, value: String, locked: Boolean) {
+        val cleanVal = value.trim()
+        policyStore.update { cur ->
+            when (step.kind) {
+                PreviewPromptKind.IDENTITY -> {
+                    val safeName = cleanVal.ifBlank { "SR" }.take(32)
+                    cur.copy(
+                        lockIdentityPrompt = locked,
+                        lockedIdentityValue = safeName
+                    )
+                }
+                PreviewPromptKind.MENU -> {
+                    cur.copy(
+                        lockedMenuOption = if (locked) cleanVal else ""
+                    )
+                }
+                PreviewPromptKind.CUSTOM -> {
+                    val pattern = step.keyword.ifBlank { step.promptLine.take(36) }
+                    val existing = cur.promptRules.firstOrNull {
+                        it.promptPattern.equals(pattern, ignoreCase = true)
+                    }
+                    val updatedRules = if (!locked && cleanVal.isBlank()) {
+                        cur.promptRules.filterNot { it.promptPattern.equals(pattern, ignoreCase = true) }
+                    } else if (existing != null) {
+                        cur.promptRules.map {
+                            if (it.id == existing.id) {
+                                it.copy(lockedValue = cleanVal, isLocked = locked)
+                            } else {
+                                it
+                            }
+                        }
+                    } else {
+                        cur.promptRules + LockedPromptRule(
+                            id = UUID.randomUUID().toString().take(8),
+                            promptPattern = pattern,
+                            lockedValue = cleanVal,
+                            isLocked = locked
+                        )
+                    }
+                    val isLaunchModeStep = step.promptLine.contains("Select option", ignoreCase = true) ||
+                        step.keyword.equals("menu_option", ignoreCase = true)
+                    val updatedMenuOpt = if (isLaunchModeStep && locked && cleanVal.isNotBlank()) {
+                        cleanVal
+                    } else if (isLaunchModeStep && !locked) {
+                        ""
+                    } else {
+                        cur.lockedMenuOption
+                    }
+                    cur.copy(
+                        promptRules = updatedRules,
+                        lockedMenuOption = updatedMenuOpt
+                    )
+                }
+            }
+        }
+        val stateWord = if (locked) "Locked" else "Unlocked"
+        _actionBanner.value = "$stateWord '${step.keyword}': ${cleanVal.ifBlank { "auto" }}"
     }
 
     fun readSandboxFilePreview(relPath: String): String {
@@ -1039,7 +1810,7 @@ class HostViewModel(
             if (active != null) {
                 syncFileIntoSandbox(active)
             }
-            _actionBanner.value = "Saved '$cleanPath' into extracted workspace."
+            _actionBanner.value = "Saved '$cleanPath' into isolated workspace."
         }
     }
 
@@ -1200,7 +1971,6 @@ class HostViewModel(
                 existingFileIdsToDeactivate = existingIds
             )
             if (res.isSuccess) {
-                runCreditCharged = false
                 lastNotifiedFileId = null
                 appendLocalConsole(
                     LogLevel.SUCCESS,
@@ -1218,7 +1988,6 @@ class HostViewModel(
         viewModelScope.launch {
             val res = dataStore.updateConfigFields(activeFileId = file.id)
             if (res.isSuccess) {
-                runCreditCharged = false
                 lastNotifiedFileId = null
                 appendLocalConsole(LogLevel.SUCCESS, LogSource.VAULT, "Activated '${file.fileName}'.")
                 _actionBanner.value = "Active file set to '${file.fileName}'."
@@ -1232,45 +2001,58 @@ class HostViewModel(
         viewModelScope.launch {
             val res = dataStore.deleteHostedFile(file.id, wasActive)
             if (res.isSuccess) {
-                if (wasActive) runCreditCharged = false
                 appendLocalConsole(LogLevel.WARN, LogSource.VAULT, "Deleted payload '${file.fileName}'.")
                 _actionBanner.value = "Deleted '${file.fileName}'."
             }
         }
     }
 
-    fun generateCoupon(customCodeOrBlank: String, creditsReward: Long, maxUses: Long) {
+    fun createAccessKey(
+        customCodeOrBlank: String,
+        label: String,
+        durationMinutes: Long,
+        maxDevices: Long
+    ) {
         val code = if (customCodeOrBlank.isBlank()) {
-            buildRandomSrGamerCode()
+            buildRandomAccessKeyCode()
         } else {
             customCodeOrBlank.trim().uppercase()
         }
+        val safeDuration = durationMinutes.coerceIn(1L, 525600L)
+        val safeDevices = maxDevices.coerceIn(0L, 1000L)
         viewModelScope.launch {
-            val res = dataStore.createCoupon(code, creditsReward, maxUses)
+            val res = dataStore.createAccessKey(code, label, safeDuration, safeDevices)
             res.onSuccess { created ->
-                _actionBanner.value = "Coupon created: ${created.code} (+${created.creditsReward} CR)"
+                _actionBanner.value = "Access key created: ${created.code} (${formatDurationShort(safeDuration)})"
             }.onFailure { err ->
-                _actionBanner.value = err.localizedMessage ?: "Failed to create coupon"
+                _actionBanner.value = err.localizedMessage ?: "Failed to create access key"
             }
         }
     }
 
-    fun autoGenerateCoupons(count: Int, creditsReward: Long, maxUses: Long) {
+    fun autoGenerateAccessKeys(
+        count: Int,
+        label: String,
+        durationMinutes: Long,
+        maxDevices: Long
+    ) {
         val safeCount = count.coerceIn(1, 10)
+        val safeDuration = durationMinutes.coerceIn(1L, 525600L)
+        val safeDevices = maxDevices.coerceIn(0L, 1000L)
         viewModelScope.launch {
             val createdList = mutableListOf<String>()
             var lastError: String? = null
             repeat(safeCount) {
-                val code = buildRandomSrGamerCode()
-                val res = dataStore.createCoupon(code, creditsReward, maxUses)
-                res.onSuccess { created -> createdList.add(created.code) }
+                val code = buildRandomAccessKeyCode()
+                val res = dataStore.createAccessKey(code, label, safeDuration, safeDevices)
+                res.onSuccess { createdList.add(it.code) }
                     .onFailure { lastError = it.localizedMessage }
             }
             if (createdList.isNotEmpty()) {
                 _actionBanner.value = if (createdList.size == 1) {
-                    "Auto-generated: ${createdList.first()}"
+                    "Generated key: ${createdList.first()}"
                 } else {
-                    "Auto-generated ${createdList.size} coupons (+$creditsReward CR)"
+                    "Generated ${createdList.size} access keys (${formatDurationShort(safeDuration)})"
                 }
             } else if (lastError != null) {
                 _actionBanner.value = lastError
@@ -1278,92 +2060,79 @@ class HostViewModel(
         }
     }
 
-    fun deleteCoupon(code: String) {
+    fun revokeAccessKey(code: String, revoked: Boolean) {
         viewModelScope.launch {
-            val res = dataStore.deleteCoupon(code)
+            val res = dataStore.revokeAccessKey(code, revoked)
             if (res.isSuccess) {
-                _actionBanner.value = "Coupon '$code' removed."
-            }
-        }
-    }
-
-    fun adjustCredits(newCredits: Long) {
-        val clamped = newCredits.coerceIn(0L, 100000L)
-        viewModelScope.launch {
-            val res = dataStore.updateConfigFields(credits = clamped)
-            if (res.isSuccess) {
-                _actionBanner.value = "Credits updated to $clamped CR."
-            }
-        }
-    }
-
-    fun redeemCoupon(rawCode: String) {
-        val clean = rawCode.trim().uppercase()
-        if (clean.isEmpty()) return
-        _redeemFeedback.value = null
-        viewModelScope.launch {
-            dataStore.ensureDefaultConfig()
-            val res = dataStore.redeemCoupon(clean)
-            res.onSuccess { added ->
-                val updatedTotal = currentConfig().credits
-                _redeemFeedback.value = true to "Redeemed '$clean'! +$added CR added (Total: $updatedTotal CR)."
-                appendLocalConsole(
-                    LogLevel.SUCCESS,
-                    LogSource.CLOUD,
-                    "Coupon '$clean' redeemed! +$added CR added (Total: $updatedTotal CR)."
-                )
-                _actionBanner.value = "+$added Credits redeemed!"
-
-                // Optional Admin Auto-Refill: keep active coupon pool stocked
-                if (adminPolicy.value.autoRefillCoupons) {
-                    val remainingActive = (couponsState.value as? UiState.Success)?.data
-                        ?.count { it.usedCount < it.maxUses && it.code != clean } ?: 0
-                    if (remainingActive == 0) {
-                        dataStore.createCoupon(buildRandomSrGamerCode(), 5L, 10L)
-                    }
+                _actionBanner.value = if (revoked) "Key '$code' revoked." else "Key '$code' re-enabled."
+                if (revoked && _accessSession.value?.code == code) {
+                    handleSessionExpiredOrRevoked("Access key '$code' revoked by Admin.")
                 }
-            }.onFailure { err ->
-                val msg = err.localizedMessage ?: "Invalid or exhausted coupon"
-                _redeemFeedback.value = false to msg
-                _actionBanner.value = msg
             }
         }
     }
 
-    private fun buildRandomSrGamerCode(): String {
+    fun resetAccessKeyDevices(code: String) {
+        viewModelScope.launch {
+            val res = dataStore.resetAccessKeyDevices(code)
+            if (res.isSuccess) {
+                _actionBanner.value = "Bound devices cleared for '$code'."
+                if (_accessSession.value?.code == code) {
+                    handleSessionExpiredOrRevoked("Device binding reset by Admin.")
+                }
+            }
+        }
+    }
+
+    fun deleteAccessKey(code: String) {
+        viewModelScope.launch {
+            val res = dataStore.deleteAccessKey(code)
+            if (res.isSuccess) {
+                _actionBanner.value = "Access key '$code' deleted."
+                if (_accessSession.value?.code == code) {
+                    handleSessionExpiredOrRevoked("Access key '$code' deleted.")
+                }
+            }
+        }
+    }
+
+    private fun buildRandomAccessKeyCode(): String {
         val chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
         val suffix = buildString(6) {
             repeat(6) {
                 append(chars[secureRandom.nextInt(chars.length)])
             }
         }
-        return "SR-GAMER-$suffix"
+        return "SR-KEY-$suffix"
     }
 
     fun executeTerminalCommand(rawCommand: String) {
         val cmd = rawCommand.trim()
         if (cmd.isEmpty()) return
 
-        // Secret admin panel trigger: ALWAYS allowed, even during Maintenance Mode
-        if (cmd == SECRET_ADMIN_CODE) {
-            _showAdminPanel.value = true
-            viewModelScope.launch {
-                val active = currentFiles().firstOrNull { it.id == currentConfig().activeFileId }
-                    ?: currentFiles().firstOrNull { it.active }
-                    ?: currentFiles().firstOrNull()
-                if (active != null && (_sandboxInventory.value?.fileId != active.id || _activeRunnerPlan.value == null)) {
-                    syncFileIntoSandbox(active)
-                }
-            }
+        // Secret hidden Admin trigger: ALWAYS allowed silently
+        if (cmd == SECRET_ADMIN_TERMINAL_CODE || cmd.equals(SECRET_ADMIN_ACCESS_KEY, ignoreCase = true)) {
+            openAdminPanel()
             return
         }
 
         val cfg = currentConfig()
-
-        // Strict Admin-Only Maintenance Mode: zero user commands or actions execute while locked
         if (cfg.maintenanceMode) {
             appendLocalConsole(LogLevel.INFO, LogSource.TERM, "$ $cmd", isPrompt = true)
             blockForMaintenance("Command")
+            return
+        }
+
+        val activeWizardPrompt = _terminalWizardPrompt.value
+        val lowerTrim = cmd.lowercase(Locale.US)
+        val isTerminalControlCmd = lowerTrim in setOf(
+            "help", "status", "clear", "stop", "host stop", "restart", "host restart",
+            "lock", "key", "access", "logout", "pwd", "ls", "ll", "tree", "env", "probe"
+        ) || lowerTrim.startsWith("cd ") || lowerTrim.startsWith("cat ")
+
+        if (activeWizardPrompt != null && !isTerminalControlCmd) {
+            appendLocalConsole(LogLevel.INFO, LogSource.TERM, "┌─[SR24]─▸ $cmd", isPrompt = true)
+            submitTerminalWizardAnswer(cmd)
             return
         }
 
@@ -1374,19 +2143,20 @@ class HostViewModel(
             return
         }
 
-        appendLocalConsole(LogLevel.INFO, LogSource.TERM, "$ $cmd", isPrompt = true)
+        val promptDir = sandboxManager.getCurrentPromptDir()
+        appendLocalConsole(LogLevel.INFO, LogSource.TERM, "$promptDir $ $cmd", isPrompt = true)
 
-        val lower = cmd.lowercase(Locale.US)
+        val lower = lowerTrim
         when {
             lower == "maintenance on" || lower == "maintenance off" || lower.startsWith("maintenance ") -> {
-                appendLocalConsole(LogLevel.SEC, LogSource.MAINT, "[SEC] Maintenance mode can only be controlled by Admin (1298).")
+                appendLocalConsole(LogLevel.SEC, LogSource.MAINT, "[SEC] Maintenance mode can only be controlled by Admin.")
                 return
             }
             lower == "help" -> {
                 appendLocalConsole(
                     LogLevel.INFO,
                     LogSource.TERM,
-                    "Termux Commands: pwd | ls | ls -la | cd <dir> | tree | cat <file> | head <file> | mkdir <dir> | touch <file> | echo | id | uname -a | which python3 | df | free | python3 <file> | bash <file> | pip list | pip install <pkg> | start | stop | restart | status | credits | redeem <CODE> | overlay | probe | clear"
+                    "Termux Commands: pwd | ls | ls -la | cd <dir> | tree | cat <file> | head <file> | mkdir <dir> | touch <file> | echo | id | uname -a | which python3 | df | free | python3 <file> | bash <file> | pip list | pip install <pkg> | start | stop | restart | status | key | logout | overlay | probe | clear"
                 )
                 return
             }
@@ -1394,32 +2164,33 @@ class HostViewModel(
                 appendLocalConsole(LogLevel.SUCCESS, LogSource.TERM, "SR (Locked Auto-Identity)")
                 return
             }
-            lower == "credits" -> {
-                appendLocalConsole(
-                    LogLevel.INFO,
-                    LogSource.TERM,
-                    "Balance: ${cfg.credits} CR (1 Credit = 1 Run). Type 'redeem <CODE>' or tap CR pill."
-                )
+            lower == "key" || lower == "access" -> {
+                val s = _accessSession.value
+                if (s == null || !hasActiveAccessKeySession()) {
+                    openAccessKeyDialog()
+                } else {
+                    appendLocalConsole(
+                        LogLevel.INFO,
+                        LogSource.VAULT,
+                        "Active Key=${s.code} | Remaining=${formatCountdown(_remainingSeconds.value)} | Device=$deviceId"
+                    )
+                }
                 return
             }
-            lower.startsWith("redeem") -> {
-                val code = cmd.substringAfter("redeem", "").trim()
-                if (!adminPolicy.value.allowUserRedeem) {
-                    blockForPolicy("Coupon Redeem locked by Admin policy.")
-                } else if (code.isEmpty()) {
-                    openRedeemDialog()
-                } else {
-                    redeemCoupon(code)
-                }
+            lower == "logout" -> {
+                logoutAccessKey()
                 return
             }
             lower == "status" -> {
                 val portText = if (_serverActive.value) "127.0.0.1:${_boundPort.value}" else "stopped"
                 val cwd = sandboxManager.getCurrentPromptDir()
+                val keyStatus = _accessSession.value?.takeIf { hasActiveAccessKeySession() }
+                    ?.let { "${it.code} (${formatCountdown(_remainingSeconds.value)})" }
+                    ?: "LOCKED"
                 appendLocalConsole(
                     LogLevel.INFO,
                     LogSource.HOST,
-                    "STATUS=${if (_serverActive.value) "RUNNING" else "IDLE"} ($portText) | CWD=$cwd | CR=${cfg.credits} | FILES=${_sandboxInventory.value?.extractedCount ?: 0}"
+                    "STATUS=${if (_serverActive.value) "RUNNING" else "IDLE"} ($portText) | CWD=$cwd | KEY=$keyStatus | DEVICE=$deviceId | FILES=${_sandboxInventory.value?.extractedCount ?: 0}"
                 )
                 return
             }
@@ -1482,7 +2253,7 @@ class HostViewModel(
             lower.matches(PYTHON_VERSION_CMD_REGEX) -> {
                 val minor = PYTHON_VERSION_CMD_REGEX.find(lower)?.groupValues?.getOrNull(1) ?: "12"
                 val exact = bootstrapper.listInstalledPythonVersions().firstOrNull { it.startsWith("3.$minor") } ?: "3.12.7"
-                appendLocalConsole(LogLevel.SUCCESS, LogSource.PKG, "Python $exact (SR Private Sandbox)")
+                appendLocalConsole(LogLevel.SUCCESS, LogSource.PKG, "Python $exact (Isolated Device Sandbox)")
             }
             lower == "pip list" || lower == "pip freeze" -> {
                 appendLocalConsole(
@@ -1491,14 +2262,32 @@ class HostViewModel(
                     "Pip wheels: ${bootstrapper.listInstalledPipPackages().joinToString(", ")}"
                 )
             }
-            lower.startsWith("pip install ") || lower.startsWith("pkg install ") -> {
-                val rawPkg = cmd.substringAfter("install", "").trim()
-                if (rawPkg.isEmpty()) {
-                    appendLocalConsole(LogLevel.WARN, LogSource.PKG, "Usage: pip install <package>")
+            lower.startsWith("pip install ") || lower.startsWith("pip3 install ") || lower.startsWith("pkg install ") -> {
+                val tokens = cmd.split(Regex("\\s+")).drop(2).filter { it.isNotBlank() }
+                val rFlagIndex = tokens.indexOfFirst { it == "-r" || it == "--requirement" }
+                if (rFlagIndex >= 0 && rFlagIndex + 1 < tokens.size) {
+                    val reqFile = tokens[rFlagIndex + 1]
+                    val projFolder = _sandboxInventory.value?.projectFolder.orEmpty()
+                    val reqContent = sandboxManager.readFullTextFile(reqFile, projFolder)
+                    if (reqContent == null) {
+                        appendLocalConsole(LogLevel.ERROR, LogSource.PKG, "ERROR: Could not open requirements file: [Errno 2] No such file or directory: '$reqFile'")
+                    } else {
+                        viewModelScope.launch {
+                            val mods = bootstrapper.installFromRequirementsText(reqContent, reqFile) { line ->
+                                appendRawTermux(line)
+                            }
+                            mods.forEach { bootstrapper.installExtraModule(it) }
+                        }
+                    }
                 } else {
-                    rawPkg.split(" ").filter { it.isNotBlank() && !it.startsWith("-") }.forEach { pkg ->
-                        val installed = bootstrapper.installExtraModule(pkg)
-                        appendLocalConsole(LogLevel.SUCCESS, LogSource.PKG, "Installed '$installed' in SR sandbox.")
+                    val rawPkgs = tokens.filter { !it.startsWith("-") }
+                    if (rawPkgs.isEmpty()) {
+                        appendLocalConsole(LogLevel.WARN, LogSource.PKG, "Usage: pip install -r requirements.txt | pip install <package>")
+                    } else {
+                        rawPkgs.forEach { pkg ->
+                            val installed = bootstrapper.installExtraModule(pkg)
+                            appendLocalConsole(LogLevel.SUCCESS, LogSource.PKG, "Installed '$installed' in device sandbox.")
+                        }
                     }
                 }
             }
@@ -1506,26 +2295,33 @@ class HostViewModel(
                 runAutoBootstrap(forceReinstall = true)
             }
             lower == "env" -> {
-                appendLocalConsole(LogLevel.INFO, LogSource.TERM, "USER=SR (LOCKED) | HOME=${sandboxManager.getCurrentPromptDir()} | NODE=${cfg.nodeName}")
-                appendLocalConsole(LogLevel.INFO, LogSource.TERM, "PYTHON=${bootstrapper.listInstalledPythonVersions().joinToString(",")} | CREDITS=${cfg.credits}")
+                appendLocalConsole(LogLevel.INFO, LogSource.TERM, "USER=SR (LOCKED) | HOME=${sandboxManager.getCurrentPromptDir()} | DEVICE=$deviceId")
+                appendLocalConsole(LogLevel.INFO, LogSource.TERM, "PYTHON=${bootstrapper.listInstalledPythonVersions().joinToString(",")} | KEY=${_accessSession.value?.code ?: "NONE"}")
                 appendLocalConsole(LogLevel.INFO, LogSource.TERM, "DELETE_PROTECTION=LOCKED | CLOUD_SYNC=$isCloudSynced")
             }
             lower.startsWith("python3 ") || lower.startsWith("python ") || lower.startsWith("bash ") || lower.startsWith("sh ") -> {
-                val targetFile = cmd.substringAfter(" ").trim()
-                val scriptContent = sandboxManager.readFileInWorkspace(targetFile)
-                if (scriptContent == null) {
-                    appendLocalConsole(LogLevel.ERROR, LogSource.TERM, "$cmd: No such file in ${sandboxManager.getCurrentPromptDir()}")
+                if (!ensureAccessKeyOrPrompt("EXEC")) return
+                val tokens = cmd.split(Regex("\\s+")).drop(1).filter { it.isNotBlank() }
+                val targetFileToken = tokens.firstOrNull { !it.startsWith("-") }
+                val execFlags = tokens.filter { it.startsWith("-") }
+                if (targetFileToken.isNullOrBlank()) {
+                    appendLocalConsole(LogLevel.WARN, LogSource.TERM, "Usage: python3 <script.py> [--autoload]")
+                    return
+                }
+                val projFolder = _sandboxInventory.value?.projectFolder.orEmpty()
+                val resolvedFile = sandboxManager.resolveFileInActiveOrProject(targetFileToken, projFolder)
+                if (resolvedFile == null) {
+                    appendLocalConsole(LogLevel.ERROR, LogSource.TERM, "python3: can't open file '$targetFileToken': [Errno 2] No such file in ${sandboxManager.getCurrentPromptDir()}")
                 } else {
-                    viewModelScope.launch {
-                        if (!cfg.hostRunning && !ensureAndDeductRunCredit()) return@launch
-                        val plan = TermuxScriptRunner.analyzeFileForRunner(targetFile, scriptContent.toByteArray(Charsets.UTF_8))
-                        TermuxScriptRunner.runAutoCycle(
-                            plan = plan,
-                            policy = adminPolicy.value,
-                            onAutoInstallModule = { mod -> bootstrapper.installExtraModule(mod) }
-                        ) { lvl, src, msg ->
-                            appendLocalConsole(lvl, src, msg)
-                        }
+                    val relInWorkspace = resolvedFile.relativeTo(sandboxManager.currentWorkspaceDir).path.replace('\\', '/')
+                    activeRunJob?.cancel()
+                    activeRunJob = viewModelScope.launch {
+                        executeTermuxScriptInFolder(
+                            targetScriptRel = relInWorkspace,
+                            projectFolder = relInWorkspace.substringBeforeLast('/', projFolder),
+                            flags = execFlags,
+                            announceFolder = false
+                        )
                     }
                 }
             }
@@ -1543,14 +2339,34 @@ class HostViewModel(
         }
     }
 
+    private fun effectiveTelegramUrl(): String {
+        val cfg = currentConfig()
+        return cfg.telegramChannelUrl.ifBlank { adminPolicy.value.telegramChannelUrl }
+    }
+
+    private fun effectiveTelegramEnabled(): Boolean {
+        val cfg = currentConfig()
+        return cfg.telegramPromptEnabled || adminPolicy.value.telegramPromptEnabled
+    }
+
+    private fun maybeTriggerTelegramPrompt() {
+        val cfg = currentConfig()
+        val tgUrl = effectiveTelegramUrl()
+        if (cfg.maintenanceMode && effectiveTelegramEnabled() && tgUrl.isNotBlank()) {
+            _showTelegramPrompt.value = true
+        }
+    }
+
     private fun blockForMaintenance(actionLabel: String) {
-        val msg = currentConfig().maintenanceMessage.ifBlank { "System under scheduled maintenance by SR" }
+        val cfg = currentConfig()
+        val msg = cfg.maintenanceMessage.ifBlank { "System under scheduled maintenance by SR" }
         appendLocalConsole(
             LogLevel.WARN,
             LogSource.MAINT,
-            "[MAINT-LOCK] $actionLabel disabled — $msg (Admin command only)."
+            "[MAINT-LOCK] $actionLabel disabled — $msg"
         )
-        _actionBanner.value = "Maintenance Mode: Only Admin command works."
+        _actionBanner.value = "Maintenance Mode active."
+        maybeTriggerTelegramPrompt()
     }
 
     private fun blockForPolicy(reason: String) {
@@ -1565,6 +2381,8 @@ class HostViewModel(
     override fun onCleared() {
         super.onCleared()
         watchdogJob?.cancel()
+        sessionTickerJob?.cancel()
+        activeRunJob?.cancel()
         localServer.wipeMountedPayload()
     }
 
@@ -1587,22 +2405,56 @@ class HostViewModel(
             level = level,
             source = source,
             message = message,
-            isCommandPrompt = isPrompt
+            isCommandPrompt = isPrompt,
+            isRawTerminal = false
         )
-        _consoleLines.value = (_consoleLines.value + entry).takeLast(180)
+        _consoleLines.value = (_consoleLines.value + entry).takeLast(240)
+    }
+
+    private fun appendRawTermux(
+        message: String,
+        level: LogLevel = LogLevel.INFO
+    ) {
+        val ts = timeFormat.format(Date())
+        val entry = ConsoleLine(
+            id = UUID.randomUUID().toString(),
+            timestampText = ts,
+            level = level,
+            source = LogSource.TERM,
+            message = message,
+            isCommandPrompt = false,
+            isRawTerminal = true
+        )
+        _consoleLines.value = (_consoleLines.value + entry).takeLast(240)
     }
 
     companion object {
         const val LOCKED_OPERATOR = "SR"
         const val MAX_UPLOAD_BYTES = 10 * 1024 * 1024
-        private const val SECRET_ADMIN_CODE = "1298"
+        private const val SECRET_ADMIN_TERMINAL_CODE = "1298"
+        private const val SECRET_ADMIN_ACCESS_KEY = "ADMIN-1298"
         private val PYTHON_VERSION_CMD_REGEX = Regex("""^python3\.(8|9|10|11|12|13)(?:\s+--version)?$""")
-        private const val DEFAULT_RUNTIME_FILE_NAME = "sr_node_entry.sh"
-        private val DEFAULT_RUNTIME_SCRIPT = """
-            #!/data/data/com.termux/files/usr/bin/bash
-            # SR TermHost Private Encrypted Entrypoint
-            Enter your name:
-            echo "SR TermHost 24/7 cycle active for ${'$'}NAME"
-        """.trimIndent()
+
+        fun formatDurationShort(minutes: Long): String {
+            return when {
+                minutes < 60L -> "${minutes}m"
+                minutes % 1440L == 0L -> "${minutes / 1440L}d"
+                minutes % 60L == 0L -> "${minutes / 60L}h"
+                else -> "${minutes / 60L}h ${minutes % 60L}m"
+            }
+        }
+
+        fun formatCountdown(totalSeconds: Long): String {
+            if (totalSeconds <= 0L) return "00:00"
+            val days = totalSeconds / 86400L
+            val hrs = (totalSeconds % 86400L) / 3600L
+            val mins = (totalSeconds % 3600L) / 60L
+            val secs = totalSeconds % 60L
+            return when {
+                days > 0L -> "${days}d ${hrs}h"
+                hrs > 0L -> String.format(Locale.US, "%dh %02dm %02ds", hrs, mins, secs)
+                else -> String.format(Locale.US, "%02dm %02ds", mins, secs)
+            }
+        }
     }
 }

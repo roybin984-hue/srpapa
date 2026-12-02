@@ -37,6 +37,14 @@
           "type": "string",
           "description": "Custom maintenance mode banner message."
         },
+        "telegramChannelUrl": {
+          "type": "string",
+          "description": "Optional Telegram channel URL shown during Maintenance Mode."
+        },
+        "telegramPromptEnabled": {
+          "type": "boolean",
+          "description": "Whether Maintenance Mode prompts users to join the Telegram channel."
+        },
         "activeFileId": {
           "type": "string",
           "description": "Document ID of the single currently hosted file."
@@ -51,7 +59,7 @@
         },
         "credits": {
           "type": "integer",
-          "description": "Available execution credits (1 credit = 1 run)."
+          "description": "Legacy field kept optional for compatibility."
         },
         "createdAt": {
           "type": "string",
@@ -196,65 +204,64 @@
       },
       "required": ["userId", "level", "source", "message", "createdAt"]
     },
-    "CouponCode": {
-      "title": "CouponCode",
-      "description": "Redeemable credit coupon (SR-GAMER-... or custom admin code) with configurable credit reward and max user limit.",
+    "AccessKey": {
+      "title": "AccessKey",
+      "description": "Admin-generated timed and device-limited access key (e.g. SR-KEY-8K4X9P).",
       "type": "object",
       "properties": {
         "code": {
           "type": "string",
-          "description": "Uppercase coupon code (e.g. SR-GAMER-8K4X9P)."
+          "description": "Uppercase access key code."
         },
         "createdBy": {
           "type": "string",
           "description": "Firebase UID of the admin/creator."
         },
-        "creditsReward": {
-          "type": "integer",
-          "description": "Credits granted per redemption."
+        "label": {
+          "type": "string",
+          "description": "Optional note or customer label."
         },
-        "maxUses": {
+        "durationMinutes": {
           "type": "integer",
-          "description": "Maximum number of unique users allowed to redeem."
+          "description": "Validity duration in minutes starting on first activation (minimum 1m)."
         },
-        "usedCount": {
+        "maxDevices": {
           "type": "integer",
-          "description": "Current number of redemptions."
+          "description": "Maximum unique devices allowed (0 = unlimited)."
+        },
+        "boundDevices": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "List of bound per-device installation IDs."
+        },
+        "activatedAtMillis": {
+          "type": "integer",
+          "description": "Epoch millis when first activated (0 before activation)."
+        },
+        "expiresAtMillis": {
+          "type": "integer",
+          "description": "Epoch millis when access expires (0 before activation)."
+        },
+        "revoked": {
+          "type": "boolean",
+          "description": "Whether Admin revoked this key."
         },
         "createdAt": {
           "type": "string",
-          "format": "date-time",
-          "description": "Server timestamp when coupon was created (FieldValue.serverTimestamp())."
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
         }
       },
-      "required": ["code", "createdBy", "creditsReward", "maxUses", "usedCount", "createdAt"]
-    },
-    "CouponRedemption": {
-      "title": "CouponRedemption",
-      "description": "Per-user redemption lock ensuring one redemption per user per coupon.",
-      "type": "object",
-      "properties": {
-        "userId": {
-          "type": "string",
-          "description": "Authenticated Firebase UID who redeemed the coupon."
-        },
-        "code": {
-          "type": "string",
-          "description": "Coupon code redeemed."
-        },
-        "redeemedAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Server timestamp of redemption (FieldValue.serverTimestamp())."
-        }
-      },
-      "required": ["userId", "code", "redeemedAt"]
+      "required": ["code", "createdBy", "label", "durationMinutes", "maxDevices", "boundDevices", "activatedAtMillis", "expiresAtMillis", "revoked", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
     "/users/{userId}/config/{configId}": {
       "schema": { "$ref": "#/entities/HostConfig" },
-      "description": "User-isolated terminal host configuration, credits, and online/maintenance/lock state."
+      "description": "User-isolated terminal host configuration, Telegram maintenance config, and lock state."
     },
     "/users/{userId}/hostedFiles/{fileId}": {
       "schema": { "$ref": "#/entities/HostedFile" },
@@ -268,13 +275,9 @@
       "schema": { "$ref": "#/entities/TerminalLogEntry" },
       "description": "User-isolated Termux audit and lifecycle logs."
     },
-    "/coupons/{couponCode}": {
-      "schema": { "$ref": "#/entities/CouponCode" },
-      "description": "Admin-generated redeemable credit coupons with per-coupon user limits."
-    },
-    "/coupons/{couponCode}/redemptions/{userId}": {
-      "schema": { "$ref": "#/entities/CouponRedemption" },
-      "description": "Per-user coupon redemption marker enforcing single use per user."
+    "/accessKeys/{keyCode}": {
+      "schema": { "$ref": "#/entities/AccessKey" },
+      "description": "Admin-generated timed & device-limited access keys."
     },
     "/sharedPayloads/{fileId}": {
       "schema": { "$ref": "#/entities/HostedFile" },

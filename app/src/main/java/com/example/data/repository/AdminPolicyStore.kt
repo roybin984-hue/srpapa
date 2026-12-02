@@ -11,7 +11,8 @@ import org.json.JSONObject
 
 /**
  * Persists Admin Preview & Lock rules (user controls/commands, locked prompt/name values,
- * locked menu step, admin-injected workspace files, auto-refill coupons, and permanent delete protection).
+ * locked menu step, admin-injected workspace files, Telegram maintenance prompt settings,
+ * and permanent delete protection).
  */
 class AdminPolicyStore(context: Context) {
 
@@ -37,7 +38,6 @@ class AdminPolicyStore(context: Context) {
         allowUserRestart = prefs.getBoolean("allowUserRestart", true),
         allowUserShell = prefs.getBoolean("allowUserShell", true),
         allowUserOverlay = prefs.getBoolean("allowUserOverlay", true),
-        allowUserRedeem = prefs.getBoolean("allowUserRedeem", true),
         autoExtractZip = prefs.getBoolean("autoExtractZip", true),
         autoInstallPackages = prefs.getBoolean("autoInstallPackages", true),
         autoStartCycle = prefs.getBoolean("autoStartCycle", true),
@@ -48,7 +48,8 @@ class AdminPolicyStore(context: Context) {
         lockedMenuOption = prefs.getString("lockedMenuOption", "") ?: "",
         promptRules = parsePromptRules(prefs.getString("promptRulesJson", null)),
         adminAddedFiles = parseAddedFiles(prefs.getString("adminAddedFilesJson", null)),
-        autoRefillCoupons = prefs.getBoolean("autoRefillCoupons", false)
+        telegramChannelUrl = prefs.getString("telegramChannelUrl", "") ?: "",
+        telegramPromptEnabled = prefs.getBoolean("telegramPromptEnabled", false)
     )
 
     private fun save(p: AdminPayloadPolicy) {
@@ -58,7 +59,6 @@ class AdminPolicyStore(context: Context) {
             .putBoolean("allowUserRestart", p.allowUserRestart)
             .putBoolean("allowUserShell", p.allowUserShell)
             .putBoolean("allowUserOverlay", p.allowUserOverlay)
-            .putBoolean("allowUserRedeem", p.allowUserRedeem)
             .putBoolean("autoExtractZip", p.autoExtractZip)
             .putBoolean("autoInstallPackages", p.autoInstallPackages)
             .putBoolean("autoStartCycle", p.autoStartCycle)
@@ -69,7 +69,8 @@ class AdminPolicyStore(context: Context) {
             .putString("lockedMenuOption", p.lockedMenuOption)
             .putString("promptRulesJson", serializePromptRules(p.promptRules))
             .putString("adminAddedFilesJson", serializeAddedFiles(p.adminAddedFiles))
-            .putBoolean("autoRefillCoupons", p.autoRefillCoupons)
+            .putString("telegramChannelUrl", p.telegramChannelUrl.trim().take(200))
+            .putBoolean("telegramPromptEnabled", p.telegramPromptEnabled)
             .apply()
     }
 

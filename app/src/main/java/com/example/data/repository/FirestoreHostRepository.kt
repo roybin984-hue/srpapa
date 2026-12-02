@@ -2,7 +2,8 @@ package com.example.data.repository
 
 import android.content.Context
 import com.example.R
-import com.example.data.model.CouponCode
+import com.example.data.model.AccessKey
+import com.example.data.model.AccessKeySession
 import com.example.data.model.HostConfig
 import com.example.data.model.HostedFile
 import com.example.data.model.LogLevel
@@ -17,7 +18,6 @@ import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.Query
-import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
@@ -130,17 +130,17 @@ class FirestoreHostRepository(
         )
     }
 
-    fun observeCoupons(userId: String): Flow<List<CouponCode>> = flow {
+    fun observeAccessKeys(userId: String): Flow<List<AccessKey>> = flow {
         val uid = requireUserId()
         check(uid == userId) { "Signed-in user mismatch." }
-        val path = "coupons"
+        val path = "accessKeys"
         emitAll(
-            db.collection("coupons")
+            db.collection("accessKeys")
                 .whereEqualTo("createdBy", uid)
                 .snapshots()
                 .map { snapshot ->
                     snapshot.toObjects(
-                        CouponCode::class.java,
+                        AccessKey::class.java,
                         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
                     )
                 }
@@ -206,10 +206,12 @@ class FirestoreHostRepository(
                     "vaultLocked" to false,
                     "maintenanceMode" to false,
                     "maintenanceMessage" to "System under scheduled maintenance by SR",
+                    "telegramChannelUrl" to "",
+                    "telegramPromptEnabled" to false,
                     "activeFileId" to "",
                     "hostPort" to 8090L,
                     "autoInstalled" to false,
-                    "credits" to 1L,
+                    "credits" to 0L,
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
@@ -233,10 +235,11 @@ class FirestoreHostRepository(
         vaultLocked: Boolean? = null,
         maintenanceMode: Boolean? = null,
         maintenanceMessage: String? = null,
+        telegramChannelUrl: String? = null,
+        telegramPromptEnabled: Boolean? = null,
         activeFileId: String? = null,
         hostPort: Long? = null,
-        autoInstalled: Boolean? = null,
-        credits: Long? = null
+        autoInstalled: Boolean? = null
     ): Result<Unit> {
         val docPath = "users/$userId/config/$CONFIG_DOC_ID"
         return try {
@@ -253,16 +256,14 @@ class FirestoreHostRepository(
             vaultLocked?.let { updates["vaultLocked"] = it }
             maintenanceMode?.let { updates["maintenanceMode"] = it }
             maintenanceMessage?.let { updates["maintenanceMessage"] = it.trim().take(200) }
+            telegramChannelUrl?.let { updates["telegramChannelUrl"] = it.trim().take(200) }
+            telegramPromptEnabled?.let { updates["telegramPromptEnabled"] = it }
             activeFileId?.let { updates["activeFileId"] = it.take(128) }
             hostPort?.let {
                 require(it in 1024L..65535L) { "Port must be between 1024 and 65535" }
                 updates["hostPort"] = it
             }
             autoInstalled?.let { updates["autoInstalled"] = it }
-            credits?.let {
-                require(it in 0L..100000L) { "Credits out of bounds" }
-                updates["credits"] = it
-            }
 
             val ref = db.collection("users").document(uid)
                 .collection("config").document(CONFIG_DOC_ID)
@@ -437,38 +438,49 @@ class FirestoreHostRepository(
         }
     }
 
-    suspend fun createCoupon(
+    suspend fun createAccessKey(
         userId: String,
         code: String,
-        creditsReward: Long,
-        maxUses: Long
-    ): Result<CouponCode> {
+        label: String,
+        durationMinutes: Long,
+        maxDevices: Long
+    ): Result<AccessKey> {
         val cleanCode = code.trim().uppercase()
-        val docPath = "coupons/$cleanCode"
+        val docPath = "accessKeys/$cleanCode"
         return try {
             val uid = requireUserId()
             check(uid == userId) { "Signed-in user mismatch." }
-            require(cleanCode.matches(COUPON_REGEX)) { "Invalid coupon code format (A-Z, 0-9, -)" }
-            require(creditsReward in 1L..100000L) { "Credits must be 1..100000" }
-            require(maxUses in 1L..10000L) { "Max users must be 1..10000" }
+            require(cleanCode.matches(ACCESS_KEY_REGEX)) { "Invalid access key format (A-Z, 0-9, -)" }
+            require(durationMinutes in 1L..525600L) { "Duration must be 1..525600 minutes" }
+            require(maxDevices in 0L..1000L) { "Device limit must be 0..1000 (0 = unlimited)" }
 
+            val cleanLabel = label.trim().take(80)
             val payload = mapOf(
                 "code" to cleanCode,
                 "createdBy" to uid,
-                "creditsReward" to creditsReward,
-                "maxUses" to maxUses,
-                "usedCount" to 0L,
-                "createdAt" to FieldValue.serverTimestamp()
+                "label" to cleanLabel,
+                "durationMinutes" to durationMinutes,
+                "maxDevices" to maxDevices,
+                "boundDevices" to emptyList<String>(),
+                "activatedAtMillis" to 0L,
+                "expiresAtMillis" to 0L,
+                "revoked" to false,
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
             )
-            db.collection("coupons").document(cleanCode).set(payload).await()
+            db.collection("accessKeys").document(cleanCode).set(payload).await()
             Result.success(
-                CouponCode(
+                AccessKey(
                     id = cleanCode,
                     code = cleanCode,
                     createdBy = uid,
-                    creditsReward = creditsReward,
-                    maxUses = maxUses,
-                    usedCount = 0L
+                    label = cleanLabel,
+                    durationMinutes = durationMinutes,
+                    maxDevices = maxDevices,
+                    boundDevices = emptyList(),
+                    activatedAtMillis = 0L,
+                    expiresAtMillis = 0L,
+                    revoked = false
                 )
             )
         } catch (e: CancellationException) {
@@ -479,13 +491,13 @@ class FirestoreHostRepository(
         }
     }
 
-    suspend fun deleteCoupon(userId: String, code: String): Result<Unit> {
+    suspend fun deleteAccessKey(userId: String, code: String): Result<Unit> {
         val cleanCode = code.trim().uppercase()
-        val docPath = "coupons/$cleanCode"
+        val docPath = "accessKeys/$cleanCode"
         return try {
             val uid = requireUserId()
             check(uid == userId) { "Signed-in user mismatch." }
-            db.collection("coupons").document(cleanCode).delete().await()
+            db.collection("accessKeys").document(cleanCode).delete().await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -495,62 +507,158 @@ class FirestoreHostRepository(
         }
     }
 
-    suspend fun redeemCoupon(userId: String, rawCode: String): Result<Long> {
-        val cleanCode = rawCode.trim().uppercase()
-        val docPath = "coupons/$cleanCode"
+    suspend fun revokeAccessKey(userId: String, code: String, revoked: Boolean): Result<Unit> {
+        val cleanCode = code.trim().uppercase()
+        val docPath = "accessKeys/$cleanCode"
         return try {
             val uid = requireUserId()
             check(uid == userId) { "Signed-in user mismatch." }
-            require(cleanCode.matches(COUPON_REGEX)) { "Invalid coupon format" }
+            db.collection("accessKeys").document(cleanCode)
+                .update(
+                    mapOf(
+                        "revoked" to revoked,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                .await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
 
-            val couponRef = db.collection("coupons").document(cleanCode)
-            val snap = couponRef.get().await()
+    suspend fun resetAccessKeyDevices(userId: String, code: String): Result<Unit> {
+        val cleanCode = code.trim().uppercase()
+        val docPath = "accessKeys/$cleanCode"
+        return try {
+            val uid = requireUserId()
+            check(uid == userId) { "Signed-in user mismatch." }
+            db.collection("accessKeys").document(cleanCode)
+                .update(
+                    mapOf(
+                        "boundDevices" to emptyList<String>(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                .await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun activateAccessKey(userId: String, rawCode: String, deviceId: String): Result<AccessKeySession> {
+        val cleanCode = rawCode.trim().uppercase()
+        val docPath = "accessKeys/$cleanCode"
+        return try {
+            val uid = requireUserId()
+            check(uid == userId) { "Signed-in user mismatch." }
+            require(cleanCode.matches(ACCESS_KEY_REGEX)) { "Invalid access key format" }
+
+            val keyRef = db.collection("accessKeys").document(cleanCode)
+            val snap = keyRef.get().await()
             if (!snap.exists()) {
-                return Result.failure(IllegalArgumentException("Coupon '$cleanCode' not found"))
+                return Result.failure(IllegalArgumentException("Access key '$cleanCode' not found"))
             }
-            val coupon = snap.toObject(CouponCode::class.java)
-                ?: return Result.failure(IllegalStateException("Invalid coupon record"))
+            val key = snap.toObject(AccessKey::class.java)
+                ?: return Result.failure(IllegalStateException("Invalid access key record"))
 
-            if (coupon.usedCount >= coupon.maxUses) {
-                return Result.failure(IllegalStateException("Coupon usage limit (${coupon.maxUses}) reached"))
+            if (key.revoked) {
+                return Result.failure(IllegalStateException("Access key '$cleanCode' has been revoked"))
             }
-
-            val redemptionRef = couponRef.collection("redemptions").document(uid)
-            val existingRedemption = redemptionRef.get().await()
-            if (existingRedemption.exists()) {
-                return Result.failure(IllegalStateException("You have already redeemed '$cleanCode'"))
+            val now = System.currentTimeMillis()
+            if (key.expiresAtMillis > 0L && now >= key.expiresAtMillis) {
+                return Result.failure(IllegalStateException("Access key '$cleanCode' has expired"))
             }
 
-            val configRef = db.collection("users").document(uid)
-                .collection("config").document(CONFIG_DOC_ID)
-            val cfgSnap = configRef.get().await()
-            val curCredits = (cfgSnap.get("credits") as? Number)?.toLong() ?: 1L
-            val newCredits = (curCredits + coupon.creditsReward).coerceAtMost(100000L)
+            val alreadyBound = deviceId in key.boundDevices
+            if (!alreadyBound && key.maxDevices > 0L && key.boundDevices.size >= key.maxDevices) {
+                return Result.failure(
+                    IllegalStateException("Device limit reached (${key.boundDevices.size}/${key.maxDevices} devices)")
+                )
+            }
 
-            val batch = db.batch()
-            batch.update(couponRef, mapOf("usedCount" to coupon.usedCount + 1L))
-            batch.set(
-                redemptionRef,
+            val activatedAt = if (key.activatedAtMillis > 0L) key.activatedAtMillis else now
+            val expiresAt = if (key.expiresAtMillis > 0L) {
+                key.expiresAtMillis
+            } else {
+                now + key.durationMinutes * 60_000L
+            }
+            val newDevices = if (alreadyBound) key.boundDevices else key.boundDevices + deviceId
+
+            keyRef.update(
                 mapOf(
-                    "userId" to uid,
-                    "code" to cleanCode,
-                    "redeemedAt" to FieldValue.serverTimestamp()
+                    "boundDevices" to newDevices,
+                    "activatedAtMillis" to activatedAt,
+                    "expiresAtMillis" to expiresAt,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+
+            Result.success(
+                AccessKeySession(
+                    code = key.code,
+                    label = key.label,
+                    deviceId = deviceId,
+                    durationMinutes = key.durationMinutes,
+                    maxDevices = key.maxDevices,
+                    boundDevicesCount = newDevices.size,
+                    activatedAtMillis = activatedAt,
+                    expiresAtMillis = expiresAt
                 )
             )
-            batch.set(
-                configRef,
-                mapOf(
-                    "credits" to newCredits,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                ),
-                SetOptions.merge()
-            )
-            batch.commit().await()
-            Result.success(coupon.creditsReward)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.WRITE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun validateSession(userId: String, code: String, deviceId: String): Result<AccessKeySession> {
+        val cleanCode = code.trim().uppercase()
+        val docPath = "accessKeys/$cleanCode"
+        return try {
+            val uid = requireUserId()
+            check(uid == userId) { "Signed-in user mismatch." }
+            val snap = db.collection("accessKeys").document(cleanCode).get().await()
+            if (!snap.exists()) {
+                return Result.failure(IllegalStateException("Access key deleted"))
+            }
+            val key = snap.toObject(AccessKey::class.java)
+                ?: return Result.failure(IllegalStateException("Invalid key record"))
+            if (key.revoked) {
+                return Result.failure(IllegalStateException("Access key revoked by Admin"))
+            }
+            val now = System.currentTimeMillis()
+            if (key.expiresAtMillis > 0L && now >= key.expiresAtMillis) {
+                return Result.failure(IllegalStateException("Access key expired"))
+            }
+            if (deviceId !in key.boundDevices) {
+                return Result.failure(IllegalStateException("Device binding reset by Admin"))
+            }
+            Result.success(
+                AccessKeySession(
+                    code = key.code,
+                    label = key.label,
+                    deviceId = deviceId,
+                    durationMinutes = key.durationMinutes,
+                    maxDevices = key.maxDevices,
+                    boundDevicesCount = key.boundDevices.size,
+                    activatedAtMillis = key.activatedAtMillis,
+                    expiresAtMillis = key.expiresAtMillis
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, docPath)
             Result.failure(e)
         }
     }
@@ -592,6 +700,6 @@ class FirestoreHostRepository(
         private const val CHUNKED_MARKER = "CHUNKED"
         private const val SHARED_PREFIX = "shared_"
         private val ID_REGEX = Regex("^[a-zA-Z0-9_\\-]+$")
-        private val COUPON_REGEX = Regex("^[A-Z0-9\\-]{3,40}$")
+        private val ACCESS_KEY_REGEX = Regex("^[A-Z0-9\\-]{3,40}$")
     }
 }

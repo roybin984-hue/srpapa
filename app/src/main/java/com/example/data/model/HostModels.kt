@@ -18,10 +18,12 @@ data class HostConfig(
     val vaultLocked: Boolean = false,
     val maintenanceMode: Boolean = false,
     val maintenanceMessage: String = "System under scheduled maintenance by SR",
+    val telegramChannelUrl: String = "",
+    val telegramPromptEnabled: Boolean = false,
     val activeFileId: String = "",
     val hostPort: Long = 8090L,
     val autoInstalled: Boolean = false,
-    val credits: Long = 1L,
+    val credits: Long = 0L,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 )
@@ -55,14 +57,30 @@ data class TerminalLogEntry(
 
 @Keep
 @IgnoreExtraProperties
-data class CouponCode(
+data class AccessKey(
     @DocumentId val id: String = "",
     val code: String = "",
     val createdBy: String = "",
-    val creditsReward: Long = 1L,
-    val maxUses: Long = 1L,
-    val usedCount: Long = 0L,
-    @ServerTimestamp val createdAt: Timestamp? = null
+    val label: String = "",
+    val durationMinutes: Long = 10L,
+    val maxDevices: Long = 1L,
+    val boundDevices: List<String> = emptyList(),
+    val activatedAtMillis: Long = 0L,
+    val expiresAtMillis: Long = 0L,
+    val revoked: Boolean = false,
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+data class AccessKeySession(
+    val code: String = "",
+    val label: String = "",
+    val deviceId: String = "",
+    val durationMinutes: Long = 0L,
+    val maxDevices: Long = 1L,
+    val boundDevicesCount: Int = 0,
+    val activatedAtMillis: Long = 0L,
+    val expiresAtMillis: Long = 0L
 )
 
 enum class LogLevel {
@@ -89,7 +107,28 @@ data class ConsoleLine(
     val level: LogLevel,
     val source: LogSource,
     val message: String,
-    val isCommandPrompt: Boolean = false
+    val isCommandPrompt: Boolean = false,
+    val isRawTerminal: Boolean = false
+)
+
+data class TerminalWizardChoice(
+    val value: String,
+    val label: String
+)
+
+enum class WizardStepId {
+    LAUNCH_MODE,
+    SERVER_REGION,
+    GUILD_ID,
+    GENERIC_STEP
+}
+
+data class TerminalWizardPrompt(
+    val stepId: WizardStepId,
+    val boxTitle: String,
+    val askPrompt: String,
+    val defaultValue: String = "",
+    val choices: List<TerminalWizardChoice> = emptyList()
 )
 
 data class BootstrapPackage(
@@ -129,7 +168,6 @@ data class AdminPayloadPolicy(
     val allowUserRestart: Boolean = true,
     val allowUserShell: Boolean = true,
     val allowUserOverlay: Boolean = true,
-    val allowUserRedeem: Boolean = true,
     val autoExtractZip: Boolean = true,
     val autoInstallPackages: Boolean = true,
     val autoStartCycle: Boolean = true,
@@ -140,7 +178,8 @@ data class AdminPayloadPolicy(
     val lockedMenuOption: String = "",
     val promptRules: List<LockedPromptRule> = emptyList(),
     val adminAddedFiles: Map<String, String> = emptyMap(),
-    val autoRefillCoupons: Boolean = false
+    val telegramChannelUrl: String = "",
+    val telegramPromptEnabled: Boolean = false
 )
 
 data class SandboxFileEntry(
@@ -154,6 +193,7 @@ data class SandboxInventory(
     val sourceFileName: String,
     val isZip: Boolean,
     val workspacePath: String,
+    val projectFolder: String = "",
     val entryPoint: String?,
     val extractedCount: Int,
     val files: List<SandboxFileEntry>,

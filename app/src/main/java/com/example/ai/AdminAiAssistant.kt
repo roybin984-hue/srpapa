@@ -54,7 +54,6 @@ class AdminAiAssistant {
             "allowUserRestart" to Schema.boolean(description = "Whether regular users can tap RESTART"),
             "allowUserShell" to Schema.boolean(description = "Whether regular users can execute Termux shell commands"),
             "allowUserOverlay" to Schema.boolean(description = "Whether regular users can open Floating Mini-Overlay"),
-            "allowUserRedeem" to Schema.boolean(description = "Whether regular users can redeem coupons"),
             "autoExtractZip" to Schema.boolean(description = "Whether uploaded ZIP files extract automatically into private sandbox"),
             "autoInstallPackages" to Schema.boolean(description = "Whether Python 3.8-3.13 & pip modules install automatically"),
             "autoStartCycle" to Schema.boolean(description = "Whether 24/7 execution cycle starts automatically"),
@@ -140,13 +139,12 @@ class AdminAiAssistant {
             }
             val rawJson = response.text ?: return Result.failure(IllegalStateException("AI returned empty configuration."))
             val json = JSONObject(rawJson)
-            val updatedPolicy = AdminPayloadPolicy(
+            val updatedPolicy = currentPolicy.copy(
                 allowUserStart = json.optBoolean("allowUserStart", currentPolicy.allowUserStart),
                 allowUserStop = json.optBoolean("allowUserStop", currentPolicy.allowUserStop),
                 allowUserRestart = json.optBoolean("allowUserRestart", currentPolicy.allowUserRestart),
                 allowUserShell = json.optBoolean("allowUserShell", currentPolicy.allowUserShell),
                 allowUserOverlay = json.optBoolean("allowUserOverlay", currentPolicy.allowUserOverlay),
-                allowUserRedeem = json.optBoolean("allowUserRedeem", currentPolicy.allowUserRedeem),
                 autoExtractZip = json.optBoolean("autoExtractZip", currentPolicy.autoExtractZip),
                 autoInstallPackages = json.optBoolean("autoInstallPackages", currentPolicy.autoInstallPackages),
                 autoStartCycle = json.optBoolean("autoStartCycle", currentPolicy.autoStartCycle),
@@ -193,7 +191,7 @@ class AdminAiAssistant {
             ${inventory?.previewSnippet?.take(800) ?: "(empty)"}
 
             [CURRENT USER POLICY]
-            maintenanceMode=$maintenanceMode, allowUserStart=${policy.allowUserStart}, allowUserStop=${policy.allowUserStop}, allowUserRestart=${policy.allowUserRestart}, allowUserShell=${policy.allowUserShell}, allowUserOverlay=${policy.allowUserOverlay}, allowUserRedeem=${policy.allowUserRedeem}, autoExtractZip=${policy.autoExtractZip}, autoInstallPackages=${policy.autoInstallPackages}, autoStartCycle=${policy.autoStartCycle}
+            maintenanceMode=$maintenanceMode, allowUserStart=${policy.allowUserStart}, allowUserStop=${policy.allowUserStop}, allowUserRestart=${policy.allowUserRestart}, allowUserShell=${policy.allowUserShell}, allowUserOverlay=${policy.allowUserOverlay}, autoExtractZip=${policy.autoExtractZip}, autoInstallPackages=${policy.autoInstallPackages}, autoStartCycle=${policy.autoStartCycle}
         """.trimIndent()
     }
 

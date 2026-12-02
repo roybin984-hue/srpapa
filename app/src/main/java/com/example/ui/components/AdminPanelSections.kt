@@ -18,15 +18,19 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CleaningServices
-import androidx.compose.material.icons.filled.ConfirmationNumber
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Save
@@ -50,6 +54,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -62,16 +67,21 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.data.model.AccessKey
 import com.example.data.model.AdminPayloadPolicy
-import com.example.data.model.CouponCode
 import com.example.data.model.HostConfig
 import com.example.data.model.LockedPromptRule
 import com.example.data.model.SandboxInventory
 import com.example.server.ParsedRunnerPlan
+import com.example.server.PreviewInteractiveStep
+import com.example.server.TermuxScriptRunner
+import com.example.ui.HostViewModel
 import com.example.ui.theme.AmberContainer
 import com.example.ui.theme.AmberMaint
 import com.example.ui.theme.AmberOnContainer
+import com.example.ui.theme.CrimsonContainer
 import com.example.ui.theme.CrimsonLock
+import com.example.ui.theme.CrimsonOnContainer
 import com.example.ui.theme.CyanContainer
 import com.example.ui.theme.CyanOnContainer
 import com.example.ui.theme.CyanSecondary
@@ -97,6 +107,7 @@ internal fun AdminPreviewAndLocksSection(
     onReadSandboxFile: (String) -> String,
     onUpsertSandboxFile: (relPath: String, content: String) -> Unit,
     onAdminTestRun: () -> Unit,
+    onLockPreviewStep: (PreviewInteractiveStep, String, Boolean) -> Unit,
     onUpdatePolicy: ((AdminPayloadPolicy) -> AdminPayloadPolicy) -> Unit
 ) {
     var showUpsertDialog by remember { mutableStateOf(false) }
@@ -171,7 +182,7 @@ internal fun AdminPreviewAndLocksSection(
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        sandboxInventory.files.filter { !it.isDirectory }.take(16).forEach { entry ->
+                        sandboxInventory.files.filter { !it.isDirectory }.take(32).forEach { entry ->
                             val isSel = selectedPreviewFile == entry.relativePath
                             AssistChip(
                                 onClick = { onSelectPreviewFile(entry.relativePath) },
@@ -254,6 +265,175 @@ internal fun AdminPreviewAndLocksSection(
                         )
                         Spacer(modifier = Modifier.width(4.dp))
                         Text("Test Run", maxLines = 1)
+                    }
+                }
+            }
+        }
+    }
+
+    // User-Panel Style Interactive Preview & Direct Lock Deck
+    val interactiveSteps = remember(activeRunnerPlan, adminPolicy) {
+        activeRunnerPlan?.let { TermuxScriptRunner.buildInteractiveSteps(it, adminPolicy) }.orEmpty()
+    }
+    if (interactiveSteps.isNotEmpty()) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = MaterialTheme.shapes.medium,
+            color = SlateSurfaceHigh,
+            border = BorderStroke(1.2.dp, EmeraldPrimary.copy(alpha = 0.7f))
+        ) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "User Panel Live Preview",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = EmeraldPrimary
+                        )
+                        Text(
+                            text = "Type/select answer and tap Lock to auto-fill & lock for all users.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary
+                        )
+                    }
+                    StatusPill(
+                        label = "${interactiveSteps.count { it.isLocked }}/${interactiveSteps.size} LOCKED",
+                        containerColor = EmeraldContainer,
+                        contentColor = EmeraldOnContainer
+                    )
+                }
+
+                interactiveSteps.forEach { step ->
+                    var stepDraft by remember(step.index, step.keyword, step.currentLockedValue) {
+                        mutableStateOf(
+                            step.currentLockedValue.ifBlank {
+                                step.options.firstOrNull()?.number.orEmpty()
+                            }
+                        )
+                    }
+
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = MaterialTheme.shapes.small,
+                        color = TerminalBg,
+                        border = BorderStroke(
+                            1.dp,
+                            if (step.isLocked) EmeraldPrimary.copy(alpha = 0.8f) else SlateBorder
+                        )
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "? ${step.promptLine}",
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontSize = 12.sp,
+                                    color = CyanSecondary,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                StatusPill(
+                                    label = if (step.isLocked) "LOCKED: ${step.currentLockedValue}" else "OPEN",
+                                    containerColor = if (step.isLocked) EmeraldContainer else AmberContainer,
+                                    contentColor = if (step.isLocked) EmeraldOnContainer else AmberOnContainer
+                                )
+                            }
+
+                            if (step.options.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    step.options.forEach { opt ->
+                                        val isChosen = stepDraft == opt.number
+                                        OutlinedButton(
+                                            onClick = {
+                                                stepDraft = opt.number
+                                                onLockPreviewStep(step, opt.number, true)
+                                            },
+                                            modifier = Modifier.height(48.dp),
+                                            border = BorderStroke(
+                                                1.dp,
+                                                if (isChosen && step.isLocked) EmeraldPrimary else SlateBorder
+                                            ),
+                                            colors = ButtonDefaults.outlinedButtonColors(
+                                                containerColor = if (isChosen && step.isLocked) EmeraldContainer else SlateSurface,
+                                                contentColor = if (isChosen && step.isLocked) EmeraldOnContainer else TextPrimary
+                                            )
+                                        ) {
+                                            Text("[${opt.number}] ${opt.label.take(18)}", style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    }
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedTextField(
+                                    value = stepDraft,
+                                    onValueChange = { stepDraft = it.take(64) },
+                                    label = { Text(step.keyword.ifBlank { "Value" }) },
+                                    placeholder = { Text("Enter value to lock...") },
+                                    singleLine = true,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("preview_step_input_${step.index}")
+                                )
+                                Button(
+                                    onClick = {
+                                        val sendVal = stepDraft.trim().ifBlank {
+                                            step.options.firstOrNull()?.number ?: "SR"
+                                        }
+                                        stepDraft = sendVal
+                                        onLockPreviewStep(step, sendVal, true)
+                                    },
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("preview_step_lock_button_${step.index}"),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = AmberMaint,
+                                        contentColor = TerminalBg
+                                    )
+                                ) {
+                                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Icon(Icons.Filled.Lock, contentDescription = "Send & Lock", modifier = Modifier.size(16.dp))
+                                }
+                                if (step.isLocked) {
+                                    IconButton(
+                                        onClick = {
+                                            onLockPreviewStep(step, "", false)
+                                        },
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .testTag("preview_step_unlock_button_${step.index}")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.LockOpen,
+                                            contentDescription = "Unlock Step",
+                                            tint = CrimsonLock
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -578,12 +758,6 @@ internal fun AdminPreviewAndLocksSection(
         onCheckedChange = { v -> onUpdatePolicy { it.copy(allowUserOverlay = v) } }
     )
     PolicyToggleRow(
-        title = "Allow Coupon Redeem",
-        subtitle = "Enable/Lock credit coupon redemption",
-        checked = adminPolicy.allowUserRedeem,
-        onCheckedChange = { v -> onUpdatePolicy { it.copy(allowUserRedeem = v) } }
-    )
-    PolicyToggleRow(
         title = "Auto-Extract ZIP Sandbox",
         subtitle = "Automatically extract .zip safely in ~/sr-sandbox",
         checked = adminPolicy.autoExtractZip,
@@ -641,80 +815,62 @@ internal fun AdminPreviewAndLocksSection(
 }
 
 @Composable
-internal fun AdminCouponsSection(
-    config: HostConfig,
-    adminPolicy: AdminPayloadPolicy,
-    coupons: List<CouponCode>,
-    onAdjustCredits: (Long) -> Unit,
-    onAutoGenerateCoupons: (count: Int, creditsReward: Long, maxUses: Long) -> Unit,
-    onGenerateCoupon: (customCodeOrBlank: String, creditsReward: Long, maxUses: Long) -> Unit,
-    onDeleteCoupon: (String) -> Unit,
-    onUpdatePolicy: ((AdminPayloadPolicy) -> AdminPayloadPolicy) -> Unit
+internal fun AdminAccessKeysSection(
+    accessKeys: List<AccessKey>,
+    onAutoGenerateKeys: (count: Int, label: String, durationMinutes: Long, maxDevices: Long) -> Unit,
+    onCreateCustomKey: (customCodeOrBlank: String, label: String, durationMinutes: Long, maxDevices: Long) -> Unit,
+    onRevokeKey: (code: String, revoked: Boolean) -> Unit,
+    onResetDevices: (code: String) -> Unit,
+    onDeleteKey: (code: String) -> Unit
 ) {
     val context = LocalContext.current
     var batchCount by remember { mutableIntStateOf(1) }
-    var autoCredits by remember { mutableStateOf("5") }
-    var autoMaxUsers by remember { mutableStateOf("10") }
-    var customCouponInput by remember { mutableStateOf("") }
+    var durationMinutesText by remember { mutableStateOf("10") }
+    var maxDevicesText by remember { mutableStateOf("1") }
+    var labelInput by remember { mutableStateOf("") }
+    var customKeyInput by remember { mutableStateOf("") }
+    var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
-    val activeCoupons = remember(coupons) { coupons.filter { it.usedCount < it.maxUses } }
-    val totalRemainingUses = remember(activeCoupons) {
-        activeCoupons.sumOf { (it.maxUses - it.usedCount).coerceAtLeast(0L) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            kotlinx.coroutines.delay(1000L)
+            nowMillis = System.currentTimeMillis()
+        }
     }
 
-    // Hero Balance & Pool Card
+    val activeKeys = remember(accessKeys, nowMillis) {
+        accessKeys.filter { k ->
+            !k.revoked && (k.expiresAtMillis <= 0L || k.expiresAtMillis > nowMillis)
+        }
+    }
+
+    // Pool Summary Card
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.medium,
         color = SlateSurfaceHigh,
         border = BorderStroke(1.dp, CyanSecondary.copy(alpha = 0.65f))
     ) {
-        Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column {
-                    Text("Credits & Coupon Pool", style = MaterialTheme.typography.titleSmall, color = CyanSecondary)
-                    Text(
-                        text = "${activeCoupons.size} active codes • $totalRemainingUses uses left",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = TextSecondary
-                    )
-                }
-                StatusPill("${config.credits} CR", EmeraldContainer, EmeraldOnContainer)
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Access Key Generator & Devices", style = MaterialTheme.typography.titleSmall, color = CyanSecondary)
+                Text(
+                    text = "${activeKeys.size} active / ${accessKeys.size} total • Isolated device sessions",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSecondary
+                )
             }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                listOf(1L, 5L, 10L).forEach { add ->
-                    OutlinedButton(
-                        onClick = { onAdjustCredits((config.credits + add).coerceAtMost(100000L)) },
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                    ) {
-                        Text("+$add", color = EmeraldPrimary)
-                    }
-                }
-                OutlinedButton(
-                    onClick = { onAdjustCredits(0L) },
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                ) {
-                    Text("Zero", color = CrimsonLock)
-                }
-            }
+            StatusPill("${activeKeys.size} ACTIVE", EmeraldContainer, EmeraldOnContainer)
         }
     }
 
-    // Automatic Coupon Generator Card
+    // Timed & Device-Limited Key Generator Card
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.medium,
@@ -735,12 +891,12 @@ internal fun AdminCouponsSection(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Icon(Icons.Filled.AutoAwesome, contentDescription = null, tint = AmberMaint, modifier = Modifier.size(18.dp))
-                    Text("Automatic Coupon Generator", style = MaterialTheme.typography.titleSmall, color = AmberMaint)
+                    Text("Generate Key", style = MaterialTheme.typography.titleSmall, color = AmberMaint)
                 }
-                StatusPill("AUTO", AmberContainer, AmberOnContainer)
+                StatusPill("MIN PRESET 10m", AmberContainer, AmberOnContainer)
             }
 
-            Text("Quick Credit Packs:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+            Text("Duration Presets (Custom min 1m):", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -748,17 +904,15 @@ internal fun AdminCouponsSection(
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 listOf(
-                    Triple("+5 CR / 10u", "5", "10"),
-                    Triple("+10 CR / 25u", "10", "25"),
-                    Triple("+50 CR / 100u", "50", "100"),
-                    Triple("VIP +100 CR", "100", "20")
-                ).forEach { (label, cr, users) ->
-                    val selected = autoCredits == cr && autoMaxUsers == users
+                    "10m" to "10",
+                    "30m" to "30",
+                    "1h" to "60",
+                    "24h" to "1440",
+                    "7d" to "10080"
+                ).forEach { (label, mins) ->
+                    val selected = durationMinutesText == mins
                     OutlinedButton(
-                        onClick = {
-                            autoCredits = cr
-                            autoMaxUsers = users
-                        },
+                        onClick = { durationMinutesText = mins },
                         modifier = Modifier.height(48.dp),
                         border = BorderStroke(1.dp, if (selected) EmeraldPrimary else SlateBorder),
                         colors = ButtonDefaults.outlinedButtonColors(
@@ -770,6 +924,69 @@ internal fun AdminCouponsSection(
                     }
                 }
             }
+
+            Text("Device Limit Presets:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                listOf(
+                    "1 Dev" to "1",
+                    "2 Dev" to "2",
+                    "5 Dev" to "5",
+                    "Unlimited" to "0"
+                ).forEach { (label, devs) ->
+                    val selected = maxDevicesText == devs
+                    OutlinedButton(
+                        onClick = { maxDevicesText = devs },
+                        modifier = Modifier.height(48.dp),
+                        border = BorderStroke(1.dp, if (selected) CyanSecondary else SlateBorder),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = if (selected) CyanContainer else SlateSurface,
+                            contentColor = if (selected) CyanOnContainer else TextPrimary
+                        )
+                    ) {
+                        Text(label, style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = durationMinutesText,
+                    onValueChange = { durationMinutesText = it.filter { ch -> ch.isDigit() }.take(6) },
+                    label = { Text("Custom Mins (min 1)") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("admin_key_duration_input")
+                )
+                OutlinedTextField(
+                    value = maxDevicesText,
+                    onValueChange = { maxDevicesText = it.filter { ch -> ch.isDigit() }.take(4) },
+                    label = { Text("Devices (0 = Unlim)") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("admin_key_devices_input")
+                )
+            }
+
+            OutlinedTextField(
+                value = labelInput,
+                onValueChange = { labelInput = it.take(40) },
+                label = { Text("Customer / Note Label (Optional)") },
+                placeholder = { Text("e.g. VIP User #1") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -795,38 +1012,17 @@ internal fun AdminCouponsSection(
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedTextField(
-                    value = autoCredits,
-                    onValueChange = { autoCredits = it.filter { ch -> ch.isDigit() }.take(5) },
-                    label = { Text("Credits / User") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.weight(1f)
-                )
-                OutlinedTextField(
-                    value = autoMaxUsers,
-                    onValueChange = { autoMaxUsers = it.filter { ch -> ch.isDigit() }.take(4) },
-                    label = { Text("Max Users") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.weight(1f)
-                )
-            }
-
             Button(
                 onClick = {
-                    val reward = autoCredits.toLongOrNull()?.coerceIn(1L, 100000L) ?: 5L
-                    val maxUsers = autoMaxUsers.toLongOrNull()?.coerceIn(1L, 10000L) ?: 10L
-                    onAutoGenerateCoupons(batchCount, reward, maxUsers)
+                    val mins = (durationMinutesText.toLongOrNull() ?: 10L).coerceIn(1L, 525600L)
+                    val devs = (maxDevicesText.toLongOrNull() ?: 1L).coerceIn(0L, 1000L)
+                    onAutoGenerateKeys(batchCount, labelInput.trim(), mins, devs)
+                    labelInput = ""
                 },
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(48.dp)
-                    .testTag("admin_auto_generate_coupons_button"),
+                    .testTag("admin_auto_generate_keys_button"),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = AmberMaint,
                     contentColor = TerminalBg
@@ -834,37 +1030,12 @@ internal fun AdminCouponsSection(
             ) {
                 Icon(Icons.Filled.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(6.dp))
-                Text("Auto-Generate ${batchCount}x Coupon(s)", fontWeight = FontWeight.Bold)
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Auto-Refill Pool when Empty", style = MaterialTheme.typography.labelLarge)
-                    Text(
-                        text = "Automatically generates a fresh +5 CR code when pool runs dry",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = TextSecondary
-                    )
-                }
-                Switch(
-                    checked = adminPolicy.autoRefillCoupons,
-                    onCheckedChange = { checked ->
-                        onUpdatePolicy { it.copy(autoRefillCoupons = checked) }
-                    },
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = TerminalBg,
-                        checkedTrackColor = EmeraldPrimary
-                    )
-                )
+                Text("Generate ${batchCount}x Access Key(s)", fontWeight = FontWeight.Bold)
             }
         }
     }
 
-    // Custom Manual Code Generator
+    // Custom Key Code Card
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.medium,
@@ -875,75 +1046,91 @@ internal fun AdminCouponsSection(
             modifier = Modifier.padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text("Custom Coupon Code", style = MaterialTheme.typography.labelLarge, color = CyanSecondary)
+            Text("Custom Access Key", style = MaterialTheme.typography.labelLarge, color = CyanSecondary)
             OutlinedTextField(
-                value = customCouponInput,
-                onValueChange = { customCouponInput = it.uppercase().take(40) },
-                label = { Text("Custom Code (e.g. SR-VIP-2026)") },
-                placeholder = { Text("Blank = random SR-GAMER-...") },
+                value = customKeyInput,
+                onValueChange = { customKeyInput = it.uppercase().take(40) },
+                label = { Text("Custom Key Code (e.g. SR-VIP-900)") },
+                placeholder = { Text("Blank = random SR-KEY-...") },
                 singleLine = true,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .testTag("admin_custom_coupon_input")
+                    .testTag("admin_custom_key_input")
             )
             OutlinedButton(
                 onClick = {
-                    val reward = autoCredits.toLongOrNull()?.coerceIn(1L, 100000L) ?: 5L
-                    val maxUsers = autoMaxUsers.toLongOrNull()?.coerceIn(1L, 10000L) ?: 10L
-                    onGenerateCoupon(customCouponInput.trim(), reward, maxUsers)
-                    customCouponInput = ""
+                    val mins = (durationMinutesText.toLongOrNull() ?: 10L).coerceIn(1L, 525600L)
+                    val devs = (maxDevicesText.toLongOrNull() ?: 1L).coerceIn(0L, 1000L)
+                    onCreateCustomKey(customKeyInput.trim(), labelInput.trim(), mins, devs)
+                    customKeyInput = ""
                 },
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(48.dp)
-                    .testTag("admin_generate_coupon_button"),
+                    .testTag("admin_create_custom_key_button"),
                 border = BorderStroke(1.dp, CyanSecondary)
             ) {
-                Icon(Icons.Filled.ConfirmationNumber, contentDescription = null, tint = CyanSecondary, modifier = Modifier.size(18.dp))
+                Icon(Icons.Filled.Key, contentDescription = null, tint = CyanSecondary, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(6.dp))
-                Text("Create Custom Code", color = CyanSecondary)
+                Text("Create Custom Access Key", color = CyanSecondary)
             }
         }
     }
 
-    // Active Coupons List
-    if (coupons.isNotEmpty()) {
+    // Access Keys List
+    if (accessKeys.isNotEmpty()) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("Coupons (${coupons.size})", style = MaterialTheme.typography.labelLarge)
-            if (activeCoupons.isNotEmpty()) {
+            Text("Issued Keys (${accessKeys.size})", style = MaterialTheme.typography.labelLarge)
+            if (activeKeys.isNotEmpty()) {
                 OutlinedButton(
                     onClick = {
                         val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        val payload = activeCoupons.joinToString("\n") { it.code }
-                        cb?.setPrimaryClip(ClipData.newPlainText("Active Coupons", payload))
+                        val payload = activeKeys.joinToString("\n") { it.code }
+                        cb?.setPrimaryClip(ClipData.newPlainText("Active Access Keys", payload))
                     },
                     modifier = Modifier
                         .height(48.dp)
-                        .testTag("admin_copy_all_coupons_button"),
+                        .testTag("admin_copy_all_keys_button"),
                     border = BorderStroke(1.dp, EmeraldPrimary)
                 ) {
                     Icon(Icons.Filled.ContentCopy, contentDescription = null, tint = EmeraldPrimary, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("Copy All Active", color = EmeraldPrimary, style = MaterialTheme.typography.labelSmall)
+                    Text("Copy Active", color = EmeraldPrimary, style = MaterialTheme.typography.labelSmall)
                 }
             }
         }
 
-        coupons.forEach { coupon ->
-            val maxU = coupon.maxUses.coerceAtLeast(1L)
-            val remaining = (maxU - coupon.usedCount).coerceAtLeast(0L)
-            val ratio = (coupon.usedCount.toFloat() / maxU.toFloat()).coerceIn(0f, 1f)
-            val exhausted = remaining <= 0L
+        accessKeys.forEach { key ->
+            val expired = key.expiresAtMillis > 0L && nowMillis >= key.expiresAtMillis
+            val remSecs = if (key.expiresAtMillis > 0L) {
+                ((key.expiresAtMillis - nowMillis).coerceAtLeast(0L)) / 1000L
+            } else {
+                key.durationMinutes.coerceAtLeast(1L) * 60L
+            }
+            val limitLabel = if (key.maxDevices <= 0L) "∞" else key.maxDevices.toString()
+            val ratio = if (key.maxDevices > 0L) {
+                (key.boundDevices.size.toFloat() / key.maxDevices.toFloat()).coerceIn(0f, 1f)
+            } else {
+                0f
+            }
+            val inactive = key.revoked || expired
 
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = MaterialTheme.shapes.medium,
                 color = TerminalBg,
-                border = BorderStroke(1.dp, if (exhausted) CrimsonLock.copy(alpha = 0.5f) else SlateBorder)
+                border = BorderStroke(
+                    1.dp,
+                    when {
+                        key.revoked || expired -> CrimsonLock.copy(alpha = 0.55f)
+                        key.expiresAtMillis > 0L -> EmeraldPrimary.copy(alpha = 0.7f)
+                        else -> CyanSecondary.copy(alpha = 0.55f)
+                    }
+                )
             ) {
                 Column(
                     modifier = Modifier
@@ -958,48 +1145,91 @@ internal fun AdminCouponsSection(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = coupon.code,
+                                text = key.code,
                                 fontFamily = JetBrainsMonoFontFamily,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 13.sp,
-                                color = if (exhausted) TextSecondary else CyanSecondary
+                                color = if (inactive) TextSecondary else CyanSecondary
                             )
                             Text(
-                                text = "$remaining / $maxU uses left",
+                                text = buildString {
+                                    if (key.label.isNotBlank()) append("${key.label} • ")
+                                    append("${HostViewModel.formatDurationShort(key.durationMinutes)} • ")
+                                    append("${key.boundDevices.size}/$limitLabel devices")
+                                },
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (exhausted) CrimsonLock else TextSecondary
+                                color = if (inactive) CrimsonLock else TextSecondary
                             )
                         }
+
                         StatusPill(
-                            label = "+${coupon.creditsReward} CR",
-                            containerColor = EmeraldContainer,
-                            contentColor = EmeraldOnContainer
+                            label = when {
+                                key.revoked -> "REVOKED"
+                                expired -> "EXPIRED"
+                                key.expiresAtMillis > 0L -> HostViewModel.formatCountdown(remSecs)
+                                else -> "UNUSED"
+                            },
+                            containerColor = when {
+                                inactive -> CrimsonContainer
+                                key.expiresAtMillis > 0L -> EmeraldContainer
+                                else -> CyanContainer
+                            },
+                            contentColor = when {
+                                inactive -> CrimsonOnContainer
+                                key.expiresAtMillis > 0L -> EmeraldOnContainer
+                                else -> CyanOnContainer
+                            }
                         )
+                    }
+
+                    if (key.maxDevices > 0L) {
+                        LinearProgressIndicator(
+                            progress = { ratio },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(4.dp),
+                            color = if (inactive) CrimsonLock else EmeraldPrimary,
+                            trackColor = SlateSurface
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         IconButton(
                             onClick = {
                                 val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                cb?.setPrimaryClip(ClipData.newPlainText("Coupon", coupon.code))
+                                cb?.setPrimaryClip(ClipData.newPlainText("Access Key", key.code))
                             },
                             modifier = Modifier.size(48.dp)
                         ) {
-                            Icon(Icons.Filled.ContentCopy, contentDescription = "Copy Code", tint = EmeraldPrimary)
+                            Icon(Icons.Filled.ContentCopy, contentDescription = "Copy Access Key", tint = EmeraldPrimary)
                         }
                         IconButton(
-                            onClick = { onDeleteCoupon(coupon.code) },
+                            onClick = { onResetDevices(key.code) },
                             modifier = Modifier.size(48.dp)
                         ) {
-                            Icon(Icons.Filled.Delete, contentDescription = "Delete Coupon", tint = CrimsonLock)
+                            Icon(Icons.Filled.Refresh, contentDescription = "Reset Bound Devices", tint = CyanSecondary)
+                        }
+                        IconButton(
+                            onClick = { onRevokeKey(key.code, !key.revoked) },
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (key.revoked) Icons.Filled.CheckCircle else Icons.Filled.Block,
+                                contentDescription = if (key.revoked) "Enable Key" else "Revoke Key",
+                                tint = if (key.revoked) EmeraldPrimary else AmberMaint
+                            )
+                        }
+                        IconButton(
+                            onClick = { onDeleteKey(key.code) },
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(Icons.Filled.Delete, contentDescription = "Delete Access Key", tint = CrimsonLock)
                         }
                     }
-
-                    LinearProgressIndicator(
-                        progress = { ratio },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(5.dp),
-                        color = if (exhausted) CrimsonLock else EmeraldPrimary,
-                        trackColor = SlateSurface
-                    )
                 }
             }
         }
@@ -1011,6 +1241,7 @@ internal fun AdminSystemSection(
     config: HostConfig,
     adminPolicy: AdminPayloadPolicy,
     onToggleMaintenance: (Boolean) -> Unit,
+    onSaveTelegramConfig: (telegramUrl: String, telegramEnabled: Boolean) -> Unit,
     onSaveNodeSettings: (nodeName: String, maintMessage: String, portText: String) -> Unit,
     onUpdatePolicy: ((AdminPayloadPolicy) -> AdminPayloadPolicy) -> Unit,
     onClearConsole: () -> Unit,
@@ -1023,6 +1254,12 @@ internal fun AdminSystemSection(
     var portDraft by remember(config.hostPort) { mutableStateOf(config.hostPort.toString()) }
     var maintMsgDraft by remember(config.maintenanceMessage) { mutableStateOf(config.maintenanceMessage) }
     var startupNoteDraft by remember(adminPolicy.customStartupNote) { mutableStateOf(adminPolicy.customStartupNote) }
+    var tgUrlDraft by remember(config.telegramChannelUrl, adminPolicy.telegramChannelUrl) {
+        mutableStateOf(config.telegramChannelUrl.ifBlank { adminPolicy.telegramChannelUrl })
+    }
+    var tgEnabledDraft by remember(config.telegramPromptEnabled, adminPolicy.telegramPromptEnabled) {
+        mutableStateOf(config.telegramPromptEnabled || adminPolicy.telegramPromptEnabled)
+    }
 
     LaunchedEffect(config.nodeName, config.hostPort, config.maintenanceMessage) {
         nodeNameDraft = config.nodeName
@@ -1045,9 +1282,9 @@ internal fun AdminSystemSection(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("Maintenance Mode Lock (Admin 1298 Only)", style = MaterialTheme.typography.labelLarge)
+                Text("Maintenance Mode Lock", style = MaterialTheme.typography.labelLarge)
                 Text(
-                    text = "Disables ALL user buttons & commands; only Admin (1298) works.",
+                    text = "Locks user controls & commands; Admin panel & optional Telegram prompt stay active.",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -1060,6 +1297,68 @@ internal fun AdminSystemSection(
                     checkedTrackColor = AmberMaint
                 )
             )
+        }
+    }
+
+    // Telegram Channel Maintenance Prompt Card
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.medium,
+        color = TerminalBg,
+        border = BorderStroke(1.dp, CyanSecondary.copy(alpha = 0.6f))
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Telegram Maintenance Prompt", style = MaterialTheme.typography.labelLarge, color = CyanSecondary)
+                    Text(
+                        text = "Shows Join Telegram dialog during Maintenance Mode when enabled",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextSecondary
+                    )
+                }
+                Switch(
+                    checked = tgEnabledDraft,
+                    onCheckedChange = { checked ->
+                        tgEnabledDraft = checked
+                        onSaveTelegramConfig(tgUrlDraft, checked)
+                    },
+                    modifier = Modifier.testTag("admin_telegram_prompt_switch"),
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = TerminalBg,
+                        checkedTrackColor = CyanSecondary
+                    )
+                )
+            }
+            OutlinedTextField(
+                value = tgUrlDraft,
+                onValueChange = { tgUrlDraft = it.take(200) },
+                label = { Text("Telegram Channel URL / @username") },
+                placeholder = { Text("https://t.me/your_channel") },
+                singleLine = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("admin_telegram_url_input")
+            )
+            OutlinedButton(
+                onClick = { onSaveTelegramConfig(tgUrlDraft, tgEnabledDraft) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("admin_save_telegram_button"),
+                border = BorderStroke(1.dp, CyanSecondary)
+            ) {
+                Icon(Icons.Filled.Save, contentDescription = null, tint = CyanSecondary, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Save Telegram Prompt Settings", color = CyanSecondary)
+            }
         }
     }
 

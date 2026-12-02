@@ -59,9 +59,10 @@ import com.example.server.TermuxAutoBootstrapper
 import com.example.server.TermuxSandboxManager
 import com.example.service.HostForegroundService
 import com.example.ui.HostViewModel
+import com.example.ui.components.AccessKeyDialog
 import com.example.ui.components.AdminPanelDialog
 import com.example.ui.components.NodeSettingsDialog
-import com.example.ui.components.RedeemCouponDialog
+import com.example.ui.components.TelegramPromptDialog
 import com.example.ui.components.VaultLockOverlay
 import com.example.ui.screens.PipMiniConsoleScreen
 import com.example.ui.screens.TerminalScreen
@@ -222,6 +223,7 @@ fun HostAppShell(
                     GuestHostDataStore(app, vault)
                 }
                 HostViewModel(
+                    appContext = app,
                     dataStore = dataStore,
                     vault = vault,
                     bootstrapper = TermuxAutoBootstrapper(app),
@@ -252,10 +254,14 @@ fun HostAppShell(
     val overlayEnabled by viewModel.overlayEnabled.collectAsStateWithLifecycle()
     val pipTriggerCount by viewModel.pipTriggerCount.collectAsStateWithLifecycle()
     val pendingRunnerPlan by viewModel.pendingRunnerPlan.collectAsStateWithLifecycle()
-    val couponsState by viewModel.couponsState.collectAsStateWithLifecycle()
+    val terminalWizardPrompt by viewModel.terminalWizardPrompt.collectAsStateWithLifecycle()
+    val accessKeysState by viewModel.accessKeysState.collectAsStateWithLifecycle()
+    val accessSession by viewModel.accessSession.collectAsStateWithLifecycle()
+    val remainingSeconds by viewModel.remainingSeconds.collectAsStateWithLifecycle()
     val showAdminPanel by viewModel.showAdminPanel.collectAsStateWithLifecycle()
-    val showRedeemDialog by viewModel.showRedeemDialog.collectAsStateWithLifecycle()
-    val redeemFeedback by viewModel.redeemFeedback.collectAsStateWithLifecycle()
+    val showAccessKeyDialog by viewModel.showAccessKeyDialog.collectAsStateWithLifecycle()
+    val accessKeyFeedback by viewModel.accessKeyFeedback.collectAsStateWithLifecycle()
+    val showTelegramPrompt by viewModel.showTelegramPrompt.collectAsStateWithLifecycle()
 
     var showSettingsDialog by rememberSaveable { mutableStateOf(false) }
 
@@ -356,7 +362,8 @@ fun HostAppShell(
             activeFile = activeFile,
             serverActive = serverActive,
             boundPort = boundPort,
-            recentLines = consoleLines
+            recentLines = consoleLines,
+            remainingSeconds = remainingSeconds
         )
         return
     }
@@ -391,7 +398,11 @@ fun HostAppShell(
                 keepAlive24x7 = keepAlive24x7,
                 overlayEnabled = overlayEnabled,
                 isCloudSynced = viewModel.isCloudSynced,
+                accessSession = accessSession,
+                remainingSeconds = remainingSeconds,
                 pendingRunnerPlan = pendingRunnerPlan,
+                terminalWizardPrompt = terminalWizardPrompt,
+                onSubmitWizardAnswer = viewModel::submitTerminalWizardAnswer,
                 onSelectRunnerOption = viewModel::selectRunnerMenuOption,
                 onRunActiveFile = viewModel::runActiveFile,
                 onExecuteCommand = viewModel::executeTerminalCommand,
@@ -404,7 +415,7 @@ fun HostAppShell(
                         showSettingsDialog = true
                     }
                 },
-                onOpenRedeem = viewModel::openRedeemDialog,
+                onOpenAccessKey = viewModel::openAccessKeyDialog,
                 onOpenMiniOverlay = triggerMiniOverlay,
                 modifier = Modifier
                     .fillMaxSize()
@@ -423,7 +434,11 @@ fun HostAppShell(
             isCloudSynced = viewModel.isCloudSynced,
             privateVaultPath = vaultManager.getPrivateVaultPathDisplay(),
             sealedCount = vaultManager.listSealedFileCount(),
-            onOpenRedeemCoupon = viewModel::openRedeemDialog,
+            accessSession = accessSession,
+            remainingSeconds = remainingSeconds,
+            deviceId = viewModel.deviceId,
+            onOpenAccessKey = viewModel::openAccessKeyDialog,
+            onLogoutAccessKey = viewModel::logoutAccessKey,
             onToggle24x7 = viewModel::toggleKeepAlive24x7,
             onToggleOverlay = viewModel::toggleOverlayEnabled,
             onEnterMiniOverlay = triggerMiniOverlay,
@@ -435,17 +450,28 @@ fun HostAppShell(
         )
     }
 
-    if (showRedeemDialog && !config.maintenanceMode) {
-        RedeemCouponDialog(
-            currentCredits = config.credits,
-            feedback = redeemFeedback,
-            onRedeem = viewModel::redeemCoupon,
-            onDismiss = viewModel::dismissRedeemDialog
+    if (showAccessKeyDialog) {
+        AccessKeyDialog(
+            activeSession = accessSession,
+            remainingSeconds = remainingSeconds,
+            deviceId = viewModel.deviceId,
+            feedback = accessKeyFeedback,
+            onSubmitKey = viewModel::submitAccessKey,
+            onLogout = viewModel::logoutAccessKey,
+            onDismiss = viewModel::dismissAccessKeyDialog
+        )
+    }
+
+    if (showTelegramPrompt && config.maintenanceMode) {
+        TelegramPromptDialog(
+            maintenanceMessage = config.maintenanceMessage,
+            telegramChannelUrl = config.telegramChannelUrl.ifBlank { adminPolicy.telegramChannelUrl },
+            onDismiss = viewModel::dismissTelegramPrompt
         )
     }
 
     if (showAdminPanel) {
-        val coupons = (couponsState as? UiState.Success)?.data ?: emptyList()
+        val accessKeys = (accessKeysState as? UiState.Success)?.data ?: emptyList()
         AdminPanelDialog(
             config = config,
             adminPolicy = adminPolicy,
@@ -455,22 +481,25 @@ fun HostAppShell(
             adminAiBusy = adminAiBusy,
             adminAiError = adminAiError,
             hostedFiles = hostedFiles,
-            coupons = coupons,
+            accessKeys = accessKeys,
             isCloudSynced = viewModel.isCloudSynced,
             onUploadFileBytes = viewModel::uploadHostedFile,
             onActivateFile = viewModel::activateExistingFile,
             onDeleteFile = viewModel::deleteHostedFile,
             onUpdatePolicy = viewModel::updateAdminPolicy,
+            onLockPreviewStep = viewModel::lockPreviewStep,
             onReadSandboxFile = viewModel::readSandboxFilePreview,
             onUpsertSandboxFile = viewModel::upsertSandboxFile,
             onAdminTestRun = viewModel::adminTestRunPreview,
             onSendAiChat = viewModel::sendAdminAiChat,
             onAiAutoConfigure = viewModel::applyAiAutoConfig,
-            onGenerateCoupon = viewModel::generateCoupon,
-            onAutoGenerateCoupons = viewModel::autoGenerateCoupons,
-            onDeleteCoupon = viewModel::deleteCoupon,
-            onAdjustCredits = viewModel::adjustCredits,
+            onCreateAccessKey = viewModel::createAccessKey,
+            onAutoGenerateAccessKeys = viewModel::autoGenerateAccessKeys,
+            onRevokeAccessKey = viewModel::revokeAccessKey,
+            onResetAccessKeyDevices = viewModel::resetAccessKeyDevices,
+            onDeleteAccessKey = viewModel::deleteAccessKey,
             onToggleMaintenance = viewModel::adminToggleMaintenanceMode,
+            onSaveTelegramConfig = viewModel::updateTelegramMaintenanceConfig,
             onSaveNodeSettings = viewModel::updateOperatorAndNodeSettings,
             onClearConsole = viewModel::clearConsoleLogs,
             onProbeHost = viewModel::probeLiveHost,

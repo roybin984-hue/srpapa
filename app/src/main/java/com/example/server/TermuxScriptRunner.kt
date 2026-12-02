@@ -24,7 +24,8 @@ data class PreviewInteractiveStep(
     val keyword: String,
     val kind: PreviewPromptKind,
     val currentLockedValue: String = "",
-    val isLocked: Boolean = false
+    val isLocked: Boolean = false,
+    val options: List<TermuxMenuOption> = emptyList()
 )
 
 data class ParsedRunnerPlan(
@@ -38,24 +39,29 @@ data class ParsedRunnerPlan(
     val menuOptions: List<TermuxMenuOption>,
     val detectedNamePrompts: List<String>,
     val detectedPrompts: List<String> = emptyList(),
+    val promptStepOptions: Map<String, List<TermuxMenuOption>> = emptyMap(),
     val scriptLines: List<String>
 )
 
 object TermuxScriptRunner {
 
-    private val OPTION_REGEX = Regex("""^\s*(?:\[(\d+)\]|(\d+)[.)])\s+(.+)$""")
+    private val OPTION_REGEX = Regex("""^\s*(?:[-◆*•]\s*)?(?:\[(\d+)\]|(\d+)[.)]|◆\s*(\d+))\s+(.+)$""")
     private val NAME_PROMPT_REGEX = Regex(
-        """(?i)(enter\s+.*name|your\s+name|username|user_name|full\s*name|operator|naam|apna\s+naam|author|owner|player\s*name|client\s*name|name\s*[:?>]|read\s+(?:-p\s+)?["']?.*name|input\(.*name|sr\s*river)"""
+        """(?i)(^(?:enter\s+your\s+name|enter\s+name|your\s+name|naam|apna\s+naam)\s*[:?>]?$|read\s+(?:-p\s+)?["']?.*name|(?:input|raw_input|_mini_ask)\s*\([^)]*(?:name|operator|naam))"""
     )
     private val GENERIC_PROMPT_REGEX = Regex(
-        """(?i)(input\s*\(|raw_input\s*\(|read\s+-p|prompt\s*=|enter\s+[a-z0-9_ ]{2,30}[:?>])"""
+        """(?i)(_mini_ask\s*\(|(?<![a-z0-9_])input\s*\(|raw_input\s*\(|read\s+-p\b)"""
     )
+    private val PROMPT_DEF_SKIP_REGEX = Regex("""^\s*def\s+(_mini_ask|ask|prompt)\b|\{p\}""")
     private val PY_IMPORT_REGEX = Regex("""^\s*(?:import|from)\s+([a-zA-Z0-9_]+)""")
     private val REQ_PKG_REGEX = Regex("""^\s*([a-zA-Z0-9_.\-]+)""")
     private val PY_SHEBANG_VER_REGEX = Regex("""python(3(?:\.\d+)?)""")
+    private val F_COLOR_TOKEN_REGEX = Regex("""\{[A-Za-z0-9_]+\.[A-Za-z0-9_]+\}""")
+    private val ANSI_ESCAPE_REGEX = Regex("""\u001B\[[;\d]*m""")
 
     private const val MAX_ZIP_ENTRIES = 256
     private const val MAX_ZIP_INSPECT_BYTES = 16L * 1024L * 1024L
+    private const val MAX_SCAN_LINES = 6000
 
     fun analyzeFileForRunner(fileName: String, contentBytes: ByteArray): ParsedRunnerPlan {
         if (isZipPayload(fileName, contentBytes)) {
@@ -151,6 +157,22 @@ object TermuxScriptRunner {
         )
     }
 
+    private fun normalizeLineForParsing(raw: String): String {
+        return raw
+            .replace(ANSI_ESCAPE_REGEX, "")
+            .replace(F_COLOR_TOKEN_REGEX, "")
+            .trim()
+            .let { s ->
+                // Clean python f-string list item wrappers like f"◆ 1  Create..." -> ◆ 1  Create...
+                if ((s.startsWith("f\"") || s.startsWith("f'")) && (s.endsWith("\",") || s.endsWith("',") || s.endsWith("\"") || s.endsWith("'"))) {
+                    s.drop(2).trimEnd(',', '"', '\'', ' ')
+                } else {
+                    s
+                }
+            }
+            .replace(Regex("""\s{2,}"""), " ")
+    }
+
     private fun analyzeScriptText(
         displayFileName: String,
         text: String,
@@ -159,12 +181,17 @@ object TermuxScriptRunner {
         entryScriptName: String?,
         extraModules: Set<String>
     ): ParsedRunnerPlan {
-        val lines = text.lines()
+        val allNonBlankLines = text.lines()
             .map { it.trimEnd() }
             .filter { it.isNotBlank() }
-            .take(120)
+            .take(MAX_SCAN_LINES)
+
+        val snippetLines = allNonBlankLines.take(120)
 
         val parsedOptions = mutableListOf<TermuxMenuOption>()
+        var pendingOptionsGroup = mutableListOf<TermuxMenuOption>()
+        val promptStepOptions = linkedMapOf<String, List<TermuxMenuOption>>()
+
         val namePrompts = mutableListOf<String>()
         val allPrompts = mutableListOf<String>()
         val imports = extraModules.toMutableSet()
@@ -172,8 +199,9 @@ object TermuxScriptRunner {
         var detectedPython = effectiveName.endsWith(".py", ignoreCase = true) || isZipArchive
         var detectedPythonVer = "3.12.7"
 
-        for (line in lines) {
-            val shebangMatch = PY_SHEBANG_VER_REGEX.find(line)
+        for (rawLine in allNonBlankLines) {
+            val cleaned = normalizeLineForParsing(rawLine)
+            val shebangMatch = PY_SHEBANG_VER_REGEX.find(cleaned)
             if (shebangMatch != null) {
                 detectedPython = true
                 val verToken = shebangMatch.groupValues[1]
@@ -187,7 +215,7 @@ object TermuxScriptRunner {
                     else -> "3.12.7"
                 }
             }
-            val impMatch = PY_IMPORT_REGEX.find(line)
+            val impMatch = PY_IMPORT_REGEX.find(cleaned)
             if (impMatch != null) {
                 detectedPython = true
                 val mod = impMatch.groupValues[1]
@@ -195,21 +223,43 @@ object TermuxScriptRunner {
                     imports.add(mod)
                 }
             }
-            val optMatch = OPTION_REGEX.find(line)
+
+            if (PROMPT_DEF_SKIP_REGEX.containsMatchIn(cleaned)) {
+                continue
+            }
+
+            val optMatch = OPTION_REGEX.find(cleaned)
             if (optMatch != null) {
-                val num = optMatch.groupValues[1].ifBlank { optMatch.groupValues[2] }
-                val label = optMatch.groupValues[3].trim()
-                if (parsedOptions.none { it.number == num }) {
-                    parsedOptions.add(TermuxMenuOption(num, label))
+                val num = optMatch.groupValues[1]
+                    .ifBlank { optMatch.groupValues[2] }
+                    .ifBlank { optMatch.groupValues[3] }
+                val label = optMatch.groupValues[4].trim().trimEnd('"', '\'', ',').trim()
+                if (num.isNotBlank() && label.isNotBlank()) {
+                    val opt = TermuxMenuOption(num, label)
+                    if (pendingOptionsGroup.none { it.number == num && it.label == label }) {
+                        pendingOptionsGroup.add(opt)
+                    }
+                    if (parsedOptions.none { it.number == num }) {
+                        parsedOptions.add(opt)
+                    }
                 }
             }
-            if (NAME_PROMPT_REGEX.containsMatchIn(line)) {
-                val trimmed = line.trim().take(90)
+
+            if (NAME_PROMPT_REGEX.containsMatchIn(cleaned) && !cleaned.startsWith("#")) {
+                val trimmed = cleaned.take(110)
                 namePrompts.add(trimmed)
                 if (trimmed !in allPrompts) allPrompts.add(trimmed)
-            } else if (GENERIC_PROMPT_REGEX.containsMatchIn(line)) {
-                val trimmed = line.trim().take(90)
+                if (pendingOptionsGroup.isNotEmpty()) {
+                    promptStepOptions[trimmed] = pendingOptionsGroup.toList()
+                    pendingOptionsGroup = mutableListOf()
+                }
+            } else if (GENERIC_PROMPT_REGEX.containsMatchIn(cleaned) && !cleaned.startsWith("#")) {
+                val trimmed = cleaned.take(110)
                 if (trimmed !in allPrompts) allPrompts.add(trimmed)
+                if (pendingOptionsGroup.isNotEmpty()) {
+                    promptStepOptions[trimmed] = pendingOptionsGroup.toList()
+                    pendingOptionsGroup = mutableListOf()
+                }
             }
         }
 
@@ -234,12 +284,13 @@ object TermuxScriptRunner {
             isZipArchive = isZipArchive,
             zipEntryCount = zipEntryCount,
             entryScriptName = entryScriptName,
-            requiredModules = imports.toList().take(10),
+            requiredModules = imports.toList().take(12),
             promptTitle = promptTitle,
             menuOptions = finalOptions,
             detectedNamePrompts = finalNamePrompts,
             detectedPrompts = allPrompts.take(12),
-            scriptLines = lines
+            promptStepOptions = promptStepOptions,
+            scriptLines = snippetLines
         )
     }
 
@@ -289,13 +340,15 @@ object TermuxScriptRunner {
         val activeRules = policy.promptRules.filter { it.isLocked && it.promptPattern.isNotBlank() }
         val handledPrompts = mutableSetOf<String>()
 
-        for (promptLine in plan.detectedPrompts.take(6)) {
+        for (promptLine in plan.detectedPrompts.take(8)) {
             handledPrompts.add(promptLine)
-            val matchedRule = activeRules.firstOrNull {
-                promptLine.contains(it.promptPattern, ignoreCase = true)
+            val labelClean = cleanPromptLabel(promptLine)
+            val matchedRule = activeRules.firstOrNull { rule ->
+                promptLine.contains(rule.promptPattern, ignoreCase = true) ||
+                    labelClean.contains(rule.promptPattern, ignoreCase = true)
             }
             if (matchedRule != null) {
-                onLog(LogLevel.INFO, LogSource.TERM, "? $promptLine")
+                onLog(LogLevel.INFO, LogSource.TERM, "? $labelClean")
                 delay(50)
                 onLog(
                     LogLevel.SEC,
@@ -303,7 +356,7 @@ object TermuxScriptRunner {
                     "[ADMIN-LOCK] Rule '${matchedRule.promptPattern}' -> Auto-entered '${matchedRule.lockedValue}' + <ENTER>"
                 )
             } else if (NAME_PROMPT_REGEX.containsMatchIn(promptLine)) {
-                onLog(LogLevel.INFO, LogSource.TERM, "? $promptLine")
+                onLog(LogLevel.INFO, LogSource.TERM, "? $labelClean")
                 delay(50)
                 onLog(
                     LogLevel.SEC,
@@ -419,7 +472,7 @@ object TermuxScriptRunner {
         val steps = mutableListOf<PreviewInteractiveStep>()
         var idx = 0
 
-        if (plan.menuOptions.isNotEmpty()) {
+        if (plan.menuOptions.isNotEmpty() && plan.promptStepOptions.isEmpty()) {
             val optsSummary = plan.menuOptions.joinToString(" | ") { "[${it.number}] ${it.label}" }
             steps.add(
                 PreviewInteractiveStep(
@@ -428,14 +481,16 @@ object TermuxScriptRunner {
                     keyword = "menu_option",
                     kind = PreviewPromptKind.MENU,
                     currentLockedValue = policy.lockedMenuOption,
-                    isLocked = policy.lockedMenuOption.isNotBlank()
+                    isLocked = policy.lockedMenuOption.isNotBlank(),
+                    options = plan.menuOptions
                 )
             )
         }
 
         var hasIdentityStep = false
         for (rawPrompt in plan.detectedPrompts.take(8)) {
-            if (NAME_PROMPT_REGEX.containsMatchIn(rawPrompt)) {
+            val stepOpts = plan.promptStepOptions[rawPrompt].orEmpty()
+            if (NAME_PROMPT_REGEX.containsMatchIn(rawPrompt) && stepOpts.isEmpty()) {
                 hasIdentityStep = true
                 steps.add(
                     PreviewInteractiveStep(
@@ -449,19 +504,22 @@ object TermuxScriptRunner {
                 )
             } else {
                 val keyword = extractPromptKeyword(rawPrompt)
+                val labelClean = cleanPromptLabel(rawPrompt)
                 val rule = policy.promptRules.firstOrNull {
                     it.isLocked && it.promptPattern.isNotBlank() &&
                         (rawPrompt.contains(it.promptPattern, ignoreCase = true) ||
+                            labelClean.contains(it.promptPattern, ignoreCase = true) ||
                             keyword.contains(it.promptPattern, ignoreCase = true))
                 }
                 steps.add(
                     PreviewInteractiveStep(
                         index = idx++,
-                        promptLine = cleanPromptLabel(rawPrompt),
+                        promptLine = labelClean,
                         keyword = keyword,
                         kind = PreviewPromptKind.CUSTOM,
                         currentLockedValue = rule?.lockedValue.orEmpty(),
-                        isLocked = rule != null
+                        isLocked = rule != null,
+                        options = stepOpts
                     )
                 )
             }
@@ -484,17 +542,22 @@ object TermuxScriptRunner {
     }
 
     fun cleanPromptLabel(rawPrompt: String): String {
-        val quoted = Regex("""["']([^"']{2,70})["']""").find(rawPrompt)?.groupValues?.getOrNull(1)
+        val cleaned = rawPrompt
+            .replace(ANSI_ESCAPE_REGEX, "")
+            .replace(F_COLOR_TOKEN_REGEX, "")
+            .trim()
+        val quoted = Regex("""["']([^"']{2,80})["']""").find(cleaned)?.groupValues?.getOrNull(1)
         if (!quoted.isNullOrBlank()) return quoted.trim()
-        return rawPrompt
+        return cleaned
             .replace(Regex("""^[a-zA-Z0-9_]+\s*=\s*"""), "")
             .trim()
-            .take(80)
+            .take(90)
     }
 
     fun extractPromptKeyword(rawPrompt: String): String {
         val label = cleanPromptLabel(rawPrompt)
             .replace(Regex("""(?i)^(enter|input|type|select|provide)\s+"""), "")
+            .replace(Regex("""\s*\([^)]*\)\s*"""), " ")
             .trim(':', '?', '>', ' ', '"', '\'')
         return label.ifBlank { rawPrompt.take(28) }.take(36)
     }

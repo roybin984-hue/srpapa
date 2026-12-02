@@ -73,6 +73,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.example.data.model.AccessKeySession
 import com.example.data.model.AdminPayloadPolicy
 import com.example.data.model.BootstrapPackage
 import com.example.data.model.ConsoleLine
@@ -80,7 +81,10 @@ import com.example.data.model.HostConfig
 import com.example.data.model.HostedFile
 import com.example.data.model.LogLevel
 import com.example.data.model.SandboxInventory
+import com.example.data.model.TerminalWizardPrompt
+import com.example.data.model.WizardStepId
 import com.example.server.ParsedRunnerPlan
+import com.example.ui.HostViewModel
 import com.example.ui.components.MaintenanceBanner
 import com.example.ui.components.StatusPill
 import com.example.ui.theme.AmberContainer
@@ -118,7 +122,11 @@ fun TerminalScreen(
     keepAlive24x7: Boolean,
     overlayEnabled: Boolean,
     isCloudSynced: Boolean,
+    accessSession: AccessKeySession?,
+    remainingSeconds: Long,
     pendingRunnerPlan: ParsedRunnerPlan?,
+    terminalWizardPrompt: TerminalWizardPrompt? = null,
+    onSubmitWizardAnswer: (String) -> Unit = {},
     onSelectRunnerOption: (String) -> Unit,
     onRunActiveFile: () -> Unit,
     onExecuteCommand: (String) -> Unit,
@@ -127,7 +135,7 @@ fun TerminalScreen(
     onRestartHost: () -> Unit,
     onLockVault: () -> Unit,
     onOpenSettings: () -> Unit,
-    onOpenRedeem: () -> Unit,
+    onOpenAccessKey: () -> Unit,
     onOpenMiniOverlay: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -158,7 +166,9 @@ fun TerminalScreen(
         ) {
             MaintenanceBanner(
                 visible = config.maintenanceMode,
-                message = config.maintenanceMessage
+                message = config.maintenanceMessage,
+                telegramChannelUrl = config.telegramChannelUrl.ifBlank { adminPolicy.telegramChannelUrl },
+                telegramPromptEnabled = config.telegramPromptEnabled || adminPolicy.telegramPromptEnabled
             )
 
             // 1. Top Cyber Header Pill Card (Matching Screenshot Layout)
@@ -402,8 +412,73 @@ fun TerminalScreen(
                         }
                     }
 
-                    // Interactive Numbered Selection Card (when waiting for user choice + auto SR)
-                    AnimatedVisibility(visible = pendingRunnerPlan != null) {
+                    // Interactive Termux Wizard Prompt Card (e.g. main.py Step 1/2/3 when unlocked by Admin)
+                    AnimatedVisibility(visible = terminalWizardPrompt != null) {
+                        terminalWizardPrompt?.let { wiz ->
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                                    .testTag("terminal_wizard_card"),
+                                shape = RoundedCornerShape(14.dp),
+                                color = SlateSurface,
+                                border = BorderStroke(1.2.dp, EmeraldPrimary.copy(alpha = 0.8f))
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "┌─[SR24]─▸ ${wiz.askPrompt}",
+                                            fontFamily = JetBrainsMonoFontFamily,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 12.sp,
+                                            color = CyanOnContainer,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        StatusPill(wiz.boxTitle, EmeraldContainer, EmeraldPrimary)
+                                    }
+                                    if (wiz.choices.isNotEmpty()) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            wiz.choices.forEach { choice ->
+                                                Button(
+                                                    onClick = { onSubmitWizardAnswer(choice.value) },
+                                                    modifier = Modifier
+                                                        .height(48.dp)
+                                                        .testTag("wizard_choice_${choice.value}"),
+                                                    colors = ButtonDefaults.buttonColors(
+                                                        containerColor = CyanContainer,
+                                                        contentColor = CyanOnContainer
+                                                    ),
+                                                    border = BorderStroke(1.dp, CyanSecondary)
+                                                ) {
+                                                    Text(
+                                                        text = choice.label,
+                                                        fontFamily = JetBrainsMonoFontFamily,
+                                                        fontSize = 12.sp,
+                                                        fontWeight = FontWeight.Bold
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Interactive Numbered Selection Card (legacy fallback when pendingRunnerPlan is used)
+                    AnimatedVisibility(visible = pendingRunnerPlan != null && terminalWizardPrompt == null) {
                         pendingRunnerPlan?.let { plan ->
                             Surface(
                                 modifier = Modifier
@@ -460,7 +535,7 @@ fun TerminalScreen(
                         }
                     }
 
-                    // Subtle bottom status bar inside console showing active payload / extracted count, clickable credits pill & HUD
+                    // Subtle bottom status bar inside console showing active folder / extracted count, access key pill & HUD
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -472,7 +547,12 @@ fun TerminalScreen(
                         Text(
                             text = buildString {
                                 append(if (isCloudSynced) "CLOUD: " else "SANDBOX: ")
-                                append(activeFile?.fileName ?: "waiting online")
+                                val folder = sandboxInventory?.projectFolder.orEmpty()
+                                if (folder.isNotBlank()) {
+                                    append("$folder/")
+                                } else {
+                                    append(activeFile?.fileName ?: "waiting online")
+                                }
                                 if (sandboxInventory != null && sandboxInventory.isZip) {
                                     append(" (${sandboxInventory.extractedCount}f)")
                                 }
@@ -485,26 +565,27 @@ fun TerminalScreen(
                             modifier = Modifier.weight(1f)
                         )
 
-                        val canRedeem = !isLockedByMaint && adminPolicy.allowUserRedeem
+                        val hasValidKey = accessSession != null && remainingSeconds > 0L
                         Surface(
-                            onClick = onOpenRedeem,
-                            enabled = canRedeem,
+                            onClick = onOpenAccessKey,
                             shape = RoundedCornerShape(50),
-                            color = if (config.credits > 0) EmeraldContainer.copy(alpha = 0.75f) else CrimsonContainer.copy(alpha = 0.85f),
+                            color = if (hasValidKey) EmeraldContainer.copy(alpha = 0.8f) else AmberContainer.copy(alpha = 0.85f),
                             border = BorderStroke(
                                 1.dp,
-                                if (config.credits > 0) EmeraldPrimary.copy(alpha = 0.85f) else CrimsonLock
+                                if (hasValidKey) EmeraldPrimary.copy(alpha = 0.85f) else AmberMaint
                             ),
-                            modifier = Modifier
-                                .alpha(if (canRedeem) 1f else 0.4f)
-                                .testTag("redeem_credits_pill")
+                            modifier = Modifier.testTag("access_key_pill")
                         ) {
                             Text(
-                                text = "${config.credits} CR +",
+                                text = if (hasValidKey) {
+                                    "KEY • ${HostViewModel.formatCountdown(remainingSeconds)}"
+                                } else {
+                                    "KEY LOCKED"
+                                },
                                 fontFamily = JetBrainsMonoFontFamily,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 11.sp,
-                                color = if (config.credits > 0) EmeraldPrimary else CrimsonLock,
+                                color = if (hasValidKey) EmeraldPrimary else AmberMaint,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
                             )
                         }
@@ -684,11 +765,11 @@ fun TerminalScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "$",
+                        text = if (terminalWizardPrompt != null) "▸" else "$",
                         fontFamily = JetBrainsMonoFontFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = 18.sp,
-                        color = EmeraldPrimary
+                        color = if (terminalWizardPrompt != null) CyanSecondary else EmeraldPrimary
                     )
 
                     OutlinedTextField(
@@ -698,6 +779,10 @@ fun TerminalScreen(
                             Text(
                                 text = when {
                                     isLockedByMaint -> "Maintenance active — admin cmd only..."
+                                    terminalWizardPrompt?.stepId == WizardStepId.LAUNCH_MODE -> "Type 1, 2, or 3 (or tap option)..."
+                                    terminalWizardPrompt?.stepId == WizardStepId.SERVER_REGION -> "Type 1 (BD) or 2 (IND)..."
+                                    terminalWizardPrompt?.stepId == WizardStepId.GUILD_ID -> "Enter Guild ID or 0 to skip..."
+                                    terminalWizardPrompt != null -> "Enter response..."
                                     pendingRunnerPlan != null -> "Enter option [1-${pendingRunnerPlan.menuOptions.size}]..."
                                     else -> "Enter Termux command..."
                                 },
@@ -780,8 +865,75 @@ private fun CyberCircuitBackground(modifier: Modifier = Modifier) {
     }
 }
 
+private val TERMINAL_ANSI_REGEX = Regex("""\u001B\[([0-9;]*)m""")
+
+private fun stripAnsiEscapes(raw: String): String = TERMINAL_ANSI_REGEX.replace(raw, "")
+
+private fun parseAnsiAnnotatedString(raw: String, defaultColor: Color): androidx.compose.ui.text.AnnotatedString {
+    return buildAnnotatedString {
+        var curColor = defaultColor
+        var curBold = false
+        var lastIdx = 0
+        for (match in TERMINAL_ANSI_REGEX.findAll(raw)) {
+            if (match.range.first > lastIdx) {
+                withStyle(
+                    SpanStyle(
+                        color = curColor,
+                        fontWeight = if (curBold) FontWeight.Bold else FontWeight.Normal
+                    )
+                ) {
+                    append(raw.substring(lastIdx, match.range.first))
+                }
+            }
+            val codes = match.groupValues[1]
+            when (codes) {
+                "0", "" -> {
+                    curColor = defaultColor
+                    curBold = false
+                }
+                "1" -> curBold = true
+                "2" -> curColor = TextMuted
+                "38;5;45", "38;5;39", "96" -> curColor = CyanSecondary
+                "38;5;49", "38;5;121", "92" -> curColor = EmeraldPrimary
+                "38;5;220", "38;5;214", "93" -> curColor = AmberMaint
+                "38;5;208" -> curColor = NeonViolet
+                "38;5;196", "91" -> curColor = CrimsonLock
+                "38;5;255", "97" -> curColor = TextPrimary
+                "38;5;242" -> curColor = TextMuted
+                "38;5;43" -> curColor = Color(0xFF2DD4BF)
+            }
+            lastIdx = match.range.last + 1
+        }
+        if (lastIdx < raw.length) {
+            withStyle(
+                SpanStyle(
+                    color = curColor,
+                    fontWeight = if (curBold) FontWeight.Bold else FontWeight.Normal
+                )
+            ) {
+                append(raw.substring(lastIdx))
+            }
+        }
+    }
+}
+
 @Composable
 private fun TerminalConsoleRow(line: ConsoleLine) {
+    if (line.isRawTerminal) {
+        val annotated = remember(line.id, line.message) {
+            parseAnsiAnnotatedString(line.message, TextPrimary)
+        }
+        Box(modifier = Modifier.fillMaxWidth()) {
+            Text(
+                text = annotated,
+                fontFamily = JetBrainsMonoFontFamily,
+                fontSize = 11.sp,
+                lineHeight = 15.sp
+            )
+        }
+        return
+    }
+
     val levelColor = when (line.level) {
         LogLevel.INFO -> CyanSecondary
         LogLevel.SUCCESS -> EmeraldPrimary
@@ -824,6 +976,7 @@ fun PipMiniConsoleScreen(
     serverActive: Boolean,
     boundPort: Int,
     recentLines: List<ConsoleLine>,
+    remainingSeconds: Long = 0L,
     modifier: Modifier = Modifier
 ) {
     val borderBrush = remember {
@@ -909,11 +1062,11 @@ fun PipMiniConsoleScreen(
                     modifier = Modifier.weight(1f)
                 )
                 Text(
-                    text = "${config.credits} CR • AI-24/7",
+                    text = "${if (remainingSeconds > 0L) HostViewModel.formatCountdown(remainingSeconds) else "KEY REQ"} • AI-24/7",
                     fontFamily = JetBrainsMonoFontFamily,
                     fontWeight = FontWeight.Bold,
                     fontSize = 9.sp,
-                    color = EmeraldPrimary
+                    color = if (remainingSeconds > 0L) EmeraldPrimary else AmberMaint
                 )
             }
 
@@ -941,8 +1094,13 @@ fun PipMiniConsoleScreen(
                             LogLevel.WARN -> AmberMaint
                             LogLevel.ERROR, LogLevel.SEC -> CrimsonLock
                         }
+                        val preview = if (line.isRawTerminal) {
+                            stripAnsiEscapes(line.message).trim()
+                        } else {
+                            "[${line.source.name}] ${line.message}"
+                        }
                         Text(
-                            text = "[${line.source.name}] ${line.message}",
+                            text = preview,
                             fontFamily = JetBrainsMonoFontFamily,
                             fontSize = 9.sp,
                             color = color,
