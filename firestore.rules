@@ -22,6 +22,13 @@ service cloud.firestore {
       return code is string && code.size() >= 3 && code.size() <= 40 && code.matches('^[A-Z0-9\\-]+$');
     }
 
+    function isValidAccessKeyCode(code) {
+      return code is string &&
+             code.size() >= 13 &&
+             code.size() <= 40 &&
+             code.matches('^SR-GAMER-[A-Z0-9]{4,31}$');
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -276,7 +283,7 @@ service cloud.firestore {
     }
 
     function isValidAccessKey(data) {
-      return data.code is string && isValidCouponCode(data.code) &&
+      return data.code is string && isValidAccessKeyCode(data.code) &&
              data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128 &&
              data.label is string && data.label.size() <= 80 &&
              data.durationMinutes is int && data.durationMinutes >= 1 && data.durationMinutes <= 525600 &&
@@ -290,11 +297,11 @@ service cloud.firestore {
     }
 
     match /accessKeys/{keyCode} {
-      allow list: if isSignedIn();
-      allow get: if isSignedIn() && isValidCouponCode(keyCode);
+      allow list: if isSignedIn() && resource.data.createdBy == request.auth.uid;
+      allow get: if isSignedIn() && isValidAccessKeyCode(keyCode);
 
       allow create: if isSignedIn() &&
-                       isValidCouponCode(keyCode) &&
+                       isValidAccessKeyCode(keyCode) &&
                        incoming().keys().hasAll([
                          'code', 'createdBy', 'label', 'durationMinutes', 'maxDevices',
                          'boundDevices', 'activatedAtMillis', 'expiresAtMillis', 'revoked',
@@ -314,7 +321,7 @@ service cloud.firestore {
                        isValidAccessKey(incoming());
 
       allow update: if isSignedIn() &&
-                       isValidCouponCode(keyCode) &&
+                       isValidAccessKeyCode(keyCode) &&
                        isValidAccessKey(incoming()) &&
                        incoming().code == existing().code &&
                        incoming().createdBy == existing().createdBy &&

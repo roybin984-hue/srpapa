@@ -137,6 +137,7 @@ fun TerminalScreen(
     onOpenSettings: () -> Unit,
     onOpenAccessKey: () -> Unit,
     onOpenMiniOverlay: () -> Unit,
+    onOpenHostedFiles: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val isLockedByMaint = config.maintenanceMode
@@ -312,8 +313,28 @@ fun TerminalScreen(
 
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
+                            Surface(
+                                onClick = onOpenHostedFiles,
+                                enabled = !isLockedByMaint,
+                                shape = RoundedCornerShape(50),
+                                color = CyanContainer.copy(alpha = 0.78f),
+                                border = BorderStroke(1.dp, CyanSecondary.copy(alpha = 0.8f)),
+                                modifier = Modifier
+                                    .alpha(if (isLockedByMaint) 0.35f else 1f)
+                                    .testTag("hosted_files_button")
+                            ) {
+                                Text(
+                                    text = "JSON",
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 10.sp,
+                                    color = CyanSecondary,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                )
+                            }
+
                             Text(
                                 text = when {
                                     config.maintenanceMode -> "MAINT LOCK"
@@ -329,7 +350,7 @@ fun TerminalScreen(
                                     serverActive -> EmeraldPrimary
                                     else -> CyanSecondary
                                 },
-                                modifier = Modifier.padding(end = 4.dp)
+                                modifier = Modifier.padding(end = 2.dp)
                             )
 
                             IconButton(

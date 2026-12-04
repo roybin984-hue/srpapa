@@ -131,7 +131,7 @@ fun AccessKeyDialog(
                     }
                 }
 
-                if (hasActive && activeSession != null) {
+                if (activeSession != null && remainingSeconds > 0L) {
                     val limitLabel = if (activeSession.maxDevices <= 0L) "Unlimited" else activeSession.maxDevices.toString()
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
@@ -253,8 +253,8 @@ fun AccessKeyDialog(
                 OutlinedTextField(
                     value = keyInput,
                     onValueChange = { keyInput = it.uppercase().take(48) },
-                    label = { Text("Enter Access Key") },
-                    placeholder = { Text("SR-KEY-XXXXXX") },
+                    label = { Text("Enter Access Key (SR-GAMER-...)") },
+                    placeholder = { Text("SR-GAMER-XXXXXX") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(
                         capitalization = KeyboardCapitalization.Characters,

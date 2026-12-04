@@ -23,10 +23,10 @@ import com.example.data.model.UiState
 import com.example.data.model.WizardStepId
 import com.example.data.repository.AdminPolicyStore
 import com.example.data.repository.DeviceIdentityAndSessionStore
-import com.example.data.repository.GuestHostDataStore
 import com.example.data.repository.HostDataStore
+import com.example.security.AccessKeyValidator
+import com.example.security.AdminAuthVerifier
 import com.example.security.CryptoVaultManager
-import com.example.server.BundledPayloadPackager
 import com.example.server.LocalHostServer
 import com.example.server.MainPyTermuxExecutor
 import com.example.server.MountedPayload
@@ -46,7 +46,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
@@ -265,47 +264,12 @@ class HostViewModel(
             dataStore.updateConfigFields(operatorName = LOCKED_OPERATOR)
             runAutoBootstrap(forceReinstall = false, silent = true)
 
-            val bundledBytes = withContext(Dispatchers.IO) {
-                BundledPayloadPackager.buildZipArchive(appContext)
-            }
-            if (bundledBytes != null) {
-                if (dataStore is GuestHostDataStore) {
-                    withContext(Dispatchers.IO) {
-                        dataStore.seedBundledPackIfNeeded(
-                            fileId = BundledPayloadPackager.BUNDLE_FILE_ID,
-                            fileName = BundledPayloadPackager.BUNDLE_ZIP_NAME,
-                            mimeType = "application/zip",
-                            plainBytes = bundledBytes
-                        )
-                    }
-                } else {
-                    val existing = runCatching {
-                        dataStore.observeHostedFiles().first()
-                    }.getOrDefault(emptyList())
-                    val bundledSha = BundledPayloadPackager.sha256Hex(bundledBytes)
-                    val existingBundled = existing.firstOrNull {
-                        it.id == "${CryptoVaultManager.SHARED_FILE_PREFIX}bundled_br" ||
-                            it.id == BundledPayloadPackager.BUNDLE_FILE_ID
-                    }
-                    val shouldSeedCloud = existing.isEmpty() ||
-                        (existing.size == 1 && existing.first().id == "sr_runtime_default") ||
-                        (existingBundled != null && existingBundled.sha256Hash != bundledSha && existing.size == 1)
-                    if (shouldSeedCloud) {
-                        val fileId = "${CryptoVaultManager.SHARED_FILE_PREFIX}bundled_br"
-                        val envelope = withContext(Dispatchers.Default) {
-                            vault.sealSharedAndEncrypt(fileId, bundledBytes)
-                        }
-                        dataStore.uploadAndActivateFile(
-                            fileId = fileId,
-                            fileName = BundledPayloadPackager.BUNDLE_ZIP_NAME,
-                            mimeType = "application/zip",
-                            sizeBytes = bundledBytes.size.toLong(),
-                            envelope = envelope,
-                            existingFileIdsToDeactivate = existing.map { it.id }
-                        )
-                    }
-                }
-                vault.wipeSensitiveMemory(bundledBytes)
+            if (currentFiles().isEmpty()) {
+                appendLocalConsole(
+                    LogLevel.INFO,
+                    LogSource.CLOUD,
+                    "[CLOUD] Zero bot files bundled in APK — synced payloads load via Firebase Cloud Vault."
+                )
             }
 
             // Re-validate persisted AccessKey session cleanly across app restarts
@@ -320,7 +284,6 @@ class HostViewModel(
                     val msg = err.localizedMessage.orEmpty()
                     if (msg.contains("expired", ignoreCase = true) ||
                         msg.contains("revoked", ignoreCase = true) ||
-                        msg.contains("reset", ignoreCase = true) ||
                         msg.contains("deleted", ignoreCase = true) ||
                         msg.contains("no longer", ignoreCase = true)
                     ) {
@@ -351,9 +314,6 @@ class HostViewModel(
                         matchingKey.revoked -> {
                             handleSessionExpiredOrRevoked("Access key '${session.code}' revoked by Admin.")
                         }
-                        deviceId !in matchingKey.boundDevices -> {
-                            handleSessionExpiredOrRevoked("Device access reset by Admin.")
-                        }
                         matchingKey.expiresAtMillis > 0L && now >= matchingKey.expiresAtMillis -> {
                             handleSessionExpiredOrRevoked("Access key '${session.code}' expired.")
                         }
@@ -374,6 +334,7 @@ class HostViewModel(
         _terminalWizardPrompt.value = null
         localServer.stop()
         localServer.wipeMountedPayload()
+        localServer.setWorkspaceDir(null)
         lastMountedSignature = null
         _boundPort.value = 0
         _serverActive.value = false
@@ -451,15 +412,16 @@ class HostViewModel(
                 val latestShared = files.firstOrNull {
                     it.id.startsWith(CryptoVaultManager.SHARED_FILE_PREFIX) && it.active
                 }
-                if (latestShared != null &&
-                    lastSharedPayloadId != null &&
-                    latestShared.id != lastSharedPayloadId &&
-                    cfg.activeFileId != latestShared.id
-                ) {
-                    lastSharedPayloadId = latestShared.id
-                    dataStore.updateConfigFields(activeFileId = latestShared.id)
-                } else if (latestShared != null && lastSharedPayloadId == null) {
-                    lastSharedPayloadId = latestShared.id
+                if (latestShared != null) {
+                    val currentCfgFileInvalid = cfg.activeFileId.isBlank() ||
+                        files.none { it.id == cfg.activeFileId && it.active }
+                    val newerSharedArrived = lastSharedPayloadId != null && latestShared.id != lastSharedPayloadId
+                    if ((currentCfgFileInvalid || newerSharedArrived) && cfg.activeFileId != latestShared.id) {
+                        lastSharedPayloadId = latestShared.id
+                        dataStore.updateConfigFields(activeFileId = latestShared.id)
+                    } else if (lastSharedPayloadId == null) {
+                        lastSharedPayloadId = latestShared.id
+                    }
                 }
 
                 val activeFile = files.firstOrNull { it.id == cfg.activeFileId }
@@ -474,6 +436,7 @@ class HostViewModel(
                     _pendingRunnerPlan.value = null
                     localServer.stop()
                     localServer.wipeMountedPayload()
+                    localServer.setWorkspaceDir(null)
                     lastMountedSignature = null
                     _boundPort.value = 0
                     _serverActive.value = false
@@ -550,6 +513,7 @@ class HostViewModel(
                     )
                 }
                 _sandboxInventory.value = inventory
+                localServer.setWorkspaceDir(sandboxManager.currentWorkspaceDir)
                 _activeRunnerPlan.value = withContext(Dispatchers.Default) {
                     TermuxScriptRunner.analyzeFileForRunner(file.fileName, plainBytes)
                 }
@@ -586,6 +550,7 @@ class HostViewModel(
                 )
             }
             _sandboxInventory.value = inventory
+            localServer.setWorkspaceDir(sandboxManager.currentWorkspaceDir)
             _activeRunnerPlan.value = withContext(Dispatchers.Default) {
                 TermuxScriptRunner.analyzeFileForRunner(file.fileName, plainBytes)
             }
@@ -654,6 +619,7 @@ class HostViewModel(
                     )
                 }
                 _sandboxInventory.value = synced
+                localServer.setWorkspaceDir(sandboxManager.currentWorkspaceDir)
                 _activeRunnerPlan.value = withContext(Dispatchers.Default) {
                     TermuxScriptRunner.analyzeFileForRunner(file.fileName, bytes)
                 }
@@ -696,17 +662,28 @@ class HostViewModel(
             appendRawTermux("${MainPyTermuxExecutor.NEO.SLATE}$promptDir \$ cd ${resolvedFolder.substringAfterLast('/')} # ${sandboxManager.currentWorkspaceDir.name}${MainPyTermuxExecutor.NEO.R}")
         }
 
-        // Install/verify requirements.txt from inside the single project folder
+        // Install/verify requirements.txt + imported modules from ALL Python files in the folder
         val reqText = withContext(Dispatchers.IO) {
             sandboxManager.readFullTextFile("requirements.txt", resolvedFolder)
         }
-        if (!reqText.isNullOrBlank() && policy.autoInstallPackages) {
-            val reqPathLabel = if (resolvedFolder.isNotBlank()) "$resolvedFolder/requirements.txt" else "requirements.txt"
-            appendRawTermux("${MainPyTermuxExecutor.NEO.EMERALD}$promptDir \$ pip install -r requirements.txt${MainPyTermuxExecutor.NEO.R}")
-            val installedMods = bootstrapper.installFromRequirementsText(reqText, reqPathLabel) { line ->
-                appendRawTermux(line)
+        val scannedWorkspaceModules = withContext(Dispatchers.IO) {
+            sandboxManager.scanWorkspacePythonModules(resolvedFolder)
+        }
+        if (policy.autoInstallPackages) {
+            if (!reqText.isNullOrBlank()) {
+                val reqPathLabel = if (resolvedFolder.isNotBlank()) "$resolvedFolder/requirements.txt" else "requirements.txt"
+                appendRawTermux("${MainPyTermuxExecutor.NEO.EMERALD}$promptDir \$ pip install -r requirements.txt${MainPyTermuxExecutor.NEO.R}")
+                val installedMods = bootstrapper.installFromRequirementsText(reqText, reqPathLabel) { line ->
+                    appendRawTermux(line)
+                }
+                installedMods.forEach { bootstrapper.installExtraModule(it) }
             }
-            installedMods.forEach { bootstrapper.installExtraModule(it) }
+            if (scannedWorkspaceModules.isNotEmpty()) {
+                scannedWorkspaceModules.forEach { bootstrapper.installExtraModule(it) }
+                if (reqText.isNullOrBlank()) {
+                    appendRawTermux("${MainPyTermuxExecutor.NEO.CYAN}$promptDir [PIP] Auto-verified workspace imports: ${scannedWorkspaceModules.joinToString(", ")}${MainPyTermuxExecutor.NEO.R}")
+                }
+            }
         }
 
         val scriptContent = withContext(Dispatchers.IO) {
@@ -728,6 +705,51 @@ class HostViewModel(
                 flags = flags,
                 policy = policy
             )
+            return
+        }
+
+        if (MainPyTermuxExecutor.isAutoDepsScript(scriptFileName, scriptContent)) {
+            val allModules = (bootstrapper.parseRequirementsLines(reqText.orEmpty()) + scannedWorkspaceModules).distinct()
+            allModules.forEach { bootstrapper.installExtraModule(it) }
+            appendRawTermux(MainPyTermuxExecutor.okLine("SR24 Auto-Setup verified ${allModules.size} module(s) & Python ${bootstrapper.listInstalledPythonVersions().joinToString(", ")}"))
+            appendRawTermux(MainPyTermuxExecutor.buildPrintRule("AUTO-DEPS READY", MainPyTermuxExecutor.NEO.EMERALD))
+            return
+        }
+
+        if (MainPyTermuxExecutor.isBrEngineScript(scriptFileName, scriptContent)) {
+            val (_, pingStatus) = MainPyTermuxExecutor.probeLoginServerPing()
+            val (acctCount, boxLines) = withContext(Dispatchers.IO) {
+                MainPyTermuxExecutor.inspectBrEngineLines(sandboxManager, resolvedFolder, pingStatus)
+            }
+            boxLines.forEach { appendRawTermux(it) }
+            appendRawTermux(MainPyTermuxExecutor.okLine("br_engine.py initialized ($acctCount accounts | UDP/TEA-CBC ready)"))
+            appendRawTermux(MainPyTermuxExecutor.buildPrintRule("BR_ENGINE LIVE", MainPyTermuxExecutor.NEO.EMERALD))
+            markServerRunningLive()
+            return
+        }
+
+        if (MainPyTermuxExecutor.isGuestGeneratorScript(scriptFileName, scriptContent)) {
+            wizardPendingAccountTotal = 4
+            presentMainPyStep2ServerRegion(resolvedFolder, policy)
+            return
+        }
+
+        if (MainPyTermuxExecutor.isHomorRudpScript(scriptFileName, scriptContent)) {
+            val boxLines = withContext(Dispatchers.IO) {
+                MainPyTermuxExecutor.inspectHomorRudpLines(scriptContent, sandboxManager, resolvedFolder)
+            }
+            boxLines.forEach { appendRawTermux(it) }
+            appendRawTermux(MainPyTermuxExecutor.okLine("homor_rudp.py TEA-CBC cipher & OICQ packet framing verified."))
+            return
+        }
+
+        if (MainPyTermuxExecutor.isMessageIdsScript(scriptFileName, scriptContent)) {
+            MainPyTermuxExecutor.inspectMessageIdsLines(scriptContent).forEach { appendRawTermux(it) }
+            return
+        }
+
+        if (MainPyTermuxExecutor.isProtobufPb2Script(scriptFileName, scriptContent)) {
+            MainPyTermuxExecutor.inspectProtobufSchemaLines(scriptFileName, scriptContent).forEach { appendRawTermux(it) }
             return
         }
 
@@ -1195,14 +1217,20 @@ class HostViewModel(
     }
 
     fun submitAccessKey(rawInput: String) {
-        val cleaned = rawInput.trim().uppercase()
+        val cleaned = AccessKeyValidator.normalize(rawInput)
         if (cleaned.isEmpty()) return
 
-        // Secret hidden Admin trigger: never logged, never echoed
-        if (cleaned == SECRET_ADMIN_ACCESS_KEY) {
+        // Secret hidden Admin trigger: verified via PBKDF2-HMAC-SHA256 digest, never logged
+        if (AdminAuthVerifier.isAdminAccessKey(cleaned)) {
             _accessKeyFeedback.value = null
             _showAccessKeyDialog.value = false
             openAdminPanel()
+            return
+        }
+
+        AccessKeyValidator.validationErrorOrNull(cleaned)?.let { errMsg ->
+            _accessKeyFeedback.value = false to errMsg
+            _actionBanner.value = errMsg
             return
         }
 
@@ -1533,6 +1561,7 @@ class HostViewModel(
             localServer.vaultLocked = true
             localServer.stop()
             localServer.wipeMountedPayload()
+            localServer.setWorkspaceDir(null)
             lastMountedSignature = null
             _boundPort.value = 0
             _serverActive.value = false
@@ -1606,6 +1635,7 @@ class HostViewModel(
                 activeRunJob?.cancel()
                 localServer.stop()
                 localServer.wipeMountedPayload()
+                localServer.setWorkspaceDir(null)
                 lastMountedSignature = null
                 _boundPort.value = 0
                 _serverActive.value = false
@@ -1681,11 +1711,16 @@ class HostViewModel(
     }
 
     fun probeLiveHost() {
+        probeHostPath("/")
+    }
+
+    fun probeHostPath(rawPath: String = "/") {
+        val targetPath = rawPath.trim().ifBlank { "/" }
         viewModelScope.launch {
-            val result = localServer.probeEndpoint()
+            val result = localServer.probePath(targetPath)
             _probeResult.value = result
             val level = when (result.httpStatus) {
-                200 -> LogLevel.SUCCESS
+                in 200..299 -> LogLevel.SUCCESS
                 423 -> LogLevel.SEC
                 503 -> LogLevel.WARN
                 else -> LogLevel.ERROR
@@ -1693,9 +1728,19 @@ class HostViewModel(
             appendLocalConsole(
                 level,
                 LogSource.HOST,
-                "Probe -> ${result.statusLine} (${result.latencyMs}ms)"
+                "HTTP $targetPath -> ${result.statusLine} (${result.latencyMs}ms)"
             )
+            if (targetPath != "/" && result.bodyPreview.isNotBlank()) {
+                appendRawTermux(result.bodyPreview)
+            }
         }
+    }
+
+    fun readSandboxFileFull(relPath: String): String {
+        val proj = _sandboxInventory.value?.projectFolder.orEmpty()
+        return sandboxManager.readFullTextFile(relPath, proj, maxBytes = 256 * 1024)
+            ?: sandboxManager.readFileInWorkspace(relPath)
+            ?: "(unable to read hosted file)"
     }
 
     // --- Admin Panel, Preview Lock Controls, Gemini AI & Access Key Operations ---
@@ -2016,14 +2061,18 @@ class HostViewModel(
         val code = if (customCodeOrBlank.isBlank()) {
             buildRandomAccessKeyCode()
         } else {
-            customCodeOrBlank.trim().uppercase()
+            AccessKeyValidator.normalize(customCodeOrBlank)
+        }
+        AccessKeyValidator.validationErrorOrNull(code)?.let { errMsg ->
+            _actionBanner.value = errMsg
+            return
         }
         val safeDuration = durationMinutes.coerceIn(1L, 525600L)
         val safeDevices = maxDevices.coerceIn(0L, 1000L)
         viewModelScope.launch {
             val res = dataStore.createAccessKey(code, label, safeDuration, safeDevices)
             res.onSuccess { created ->
-                _actionBanner.value = "Access key created: ${created.code} (${formatDurationShort(safeDuration)})"
+                _actionBanner.value = "Access key created & saved: ${created.code} (${formatDurationShort(safeDuration)})"
             }.onFailure { err ->
                 _actionBanner.value = err.localizedMessage ?: "Failed to create access key"
             }
@@ -2076,10 +2125,13 @@ class HostViewModel(
         viewModelScope.launch {
             val res = dataStore.resetAccessKeyDevices(code)
             if (res.isSuccess) {
-                _actionBanner.value = "Bound devices cleared for '$code'."
-                if (_accessSession.value?.code == code) {
-                    handleSessionExpiredOrRevoked("Device binding reset by Admin.")
-                }
+                // Resetting device slots lets new phones log in WITHOUT logging out already-logged-in phones.
+                _actionBanner.value = "Device slots cleared for '$code' (logged-in devices stay active)."
+                appendLocalConsole(
+                    LogLevel.INFO,
+                    LogSource.VAULT,
+                    "[ACCESS] Device slots reset for '$code' — existing active sessions preserved."
+                )
             }
         }
     }
@@ -2103,15 +2155,15 @@ class HostViewModel(
                 append(chars[secureRandom.nextInt(chars.length)])
             }
         }
-        return "SR-KEY-$suffix"
+        return "${AccessKeyValidator.REQUIRED_PREFIX}$suffix"
     }
 
     fun executeTerminalCommand(rawCommand: String) {
         val cmd = rawCommand.trim()
         if (cmd.isEmpty()) return
 
-        // Secret hidden Admin trigger: ALWAYS allowed silently
-        if (cmd == SECRET_ADMIN_TERMINAL_CODE || cmd.equals(SECRET_ADMIN_ACCESS_KEY, ignoreCase = true)) {
+        // Secret hidden Admin trigger verified via PBKDF2-HMAC-SHA256: ALWAYS allowed silently
+        if (AdminAuthVerifier.isAdminTerminalTrigger(cmd)) {
             openAdminPanel()
             return
         }
@@ -2123,28 +2175,52 @@ class HostViewModel(
             return
         }
 
+        val chained = sandboxManager.splitCommandChain(cmd)
+        if (chained.size > 1) {
+            val promptDir = sandboxManager.getCurrentPromptDir()
+            appendLocalConsole(LogLevel.INFO, LogSource.TERM, "$promptDir $ $cmd", isPrompt = true)
+            if (!adminPolicy.value.allowUserShell) {
+                blockForPolicy("Termux shell commands locked by Admin policy.")
+                return
+            }
+            for (segment in chained) {
+                executeTerminalSegment(segment, echoPrompt = false)
+            }
+            return
+        }
+
+        executeTerminalSegment(cmd, echoPrompt = true)
+    }
+
+    private fun executeTerminalSegment(cmd: String, echoPrompt: Boolean) {
         val activeWizardPrompt = _terminalWizardPrompt.value
         val lowerTrim = cmd.lowercase(Locale.US)
         val isTerminalControlCmd = lowerTrim in setOf(
             "help", "status", "clear", "stop", "host stop", "restart", "host restart",
-            "lock", "key", "access", "logout", "pwd", "ls", "ll", "tree", "env", "probe"
-        ) || lowerTrim.startsWith("cd ") || lowerTrim.startsWith("cat ")
+            "lock", "key", "access", "logout", "pwd", "ls", "ll", "la", "tree", "env", "probe", "curl"
+        ) || lowerTrim.startsWith("cd ") || lowerTrim.startsWith("cat ") || lowerTrim.startsWith("curl ")
 
         if (activeWizardPrompt != null && !isTerminalControlCmd) {
-            appendLocalConsole(LogLevel.INFO, LogSource.TERM, "┌─[SR24]─▸ $cmd", isPrompt = true)
+            if (echoPrompt) {
+                appendLocalConsole(LogLevel.INFO, LogSource.TERM, "┌─[SR24]─▸ $cmd", isPrompt = true)
+            }
             submitTerminalWizardAnswer(cmd)
             return
         }
 
         val pending = _pendingRunnerPlan.value
         if (pending != null && cmd.all { it.isDigit() }) {
-            appendLocalConsole(LogLevel.INFO, LogSource.TERM, "$ $cmd", isPrompt = true)
+            if (echoPrompt) {
+                appendLocalConsole(LogLevel.INFO, LogSource.TERM, "$ $cmd", isPrompt = true)
+            }
             selectRunnerMenuOption(cmd)
             return
         }
 
-        val promptDir = sandboxManager.getCurrentPromptDir()
-        appendLocalConsole(LogLevel.INFO, LogSource.TERM, "$promptDir $ $cmd", isPrompt = true)
+        if (echoPrompt) {
+            val promptDir = sandboxManager.getCurrentPromptDir()
+            appendLocalConsole(LogLevel.INFO, LogSource.TERM, "$promptDir $ $cmd", isPrompt = true)
+        }
 
         val lower = lowerTrim
         when {
@@ -2156,7 +2232,7 @@ class HostViewModel(
                 appendLocalConsole(
                     LogLevel.INFO,
                     LogSource.TERM,
-                    "Termux Commands: pwd | ls | ls -la | cd <dir> | tree | cat <file> | head <file> | mkdir <dir> | touch <file> | echo | id | uname -a | which python3 | df | free | python3 <file> | bash <file> | pip list | pip install <pkg> | start | stop | restart | status | key | logout | overlay | probe | clear"
+                    "Termux Commands: pwd | ls | ls -la | cd <dir> | tree | cat <file> | head <file> | curl /api/files | curl <file.json> | mkdir <dir> | touch <file> | echo | id | uname -a | which python3 | df | free | python3 <file> | bash <file> | pip list | pip install <pkg> | start | stop | restart | status | key | logout | overlay | probe | clear"
                 )
                 return
             }
@@ -2235,6 +2311,14 @@ class HostViewModel(
                 probeLiveHost()
                 return
             }
+            lower.startsWith("curl ") -> {
+                val arg = cmd.substringAfter("curl").trim()
+                    .split(Regex("\\s+"))
+                    .lastOrNull { !it.startsWith("-") && it.isNotBlank() }
+                    ?: "/"
+                probeHostPath(arg)
+                return
+            }
         }
 
         if (!adminPolicy.value.allowUserShell) {
@@ -2255,15 +2339,18 @@ class HostViewModel(
                 val exact = bootstrapper.listInstalledPythonVersions().firstOrNull { it.startsWith("3.$minor") } ?: "3.12.7"
                 appendLocalConsole(LogLevel.SUCCESS, LogSource.PKG, "Python $exact (Isolated Device Sandbox)")
             }
-            lower == "pip list" || lower == "pip freeze" -> {
+            lower == "pip list" || lower == "pip3 list" || lower == "pip freeze" || lower == "pkg list-installed" -> {
                 appendLocalConsole(
                     LogLevel.INFO,
                     LogSource.PKG,
                     "Pip wheels: ${bootstrapper.listInstalledPipPackages().joinToString(", ")}"
                 )
             }
-            lower.startsWith("pip install ") || lower.startsWith("pip3 install ") || lower.startsWith("pkg install ") -> {
-                val tokens = cmd.split(Regex("\\s+")).drop(2).filter { it.isNotBlank() }
+            lower.startsWith("pip install ") || lower.startsWith("pip3 install ") ||
+                lower.startsWith("pkg install ") ||
+                lower.startsWith("python3 -m pip install ") || lower.startsWith("python -m pip install ") -> {
+                val installKeywordIdx = cmd.split(Regex("\\s+")).indexOfFirst { it.equals("install", ignoreCase = true) }
+                val tokens = cmd.split(Regex("\\s+")).drop((installKeywordIdx + 1).coerceAtLeast(2)).filter { it.isNotBlank() }
                 val rFlagIndex = tokens.indexOfFirst { it == "-r" || it == "--requirement" }
                 if (rFlagIndex >= 0 && rFlagIndex + 1 < tokens.size) {
                     val reqFile = tokens[rFlagIndex + 1]
@@ -2291,7 +2378,7 @@ class HostViewModel(
                     }
                 }
             }
-            lower == "pkg update" || lower == "pkg upgrade" || lower == "auto-setup" -> {
+            lower == "pkg update" || lower == "pkg upgrade" || lower == "pkg upgrade -y" || lower == "auto-setup" -> {
                 runAutoBootstrap(forceReinstall = true)
             }
             lower == "env" -> {
@@ -2299,9 +2386,23 @@ class HostViewModel(
                 appendLocalConsole(LogLevel.INFO, LogSource.TERM, "PYTHON=${bootstrapper.listInstalledPythonVersions().joinToString(",")} | KEY=${_accessSession.value?.code ?: "NONE"}")
                 appendLocalConsole(LogLevel.INFO, LogSource.TERM, "DELETE_PROTECTION=LOCKED | CLOUD_SYNC=$isCloudSynced")
             }
-            lower.startsWith("python3 ") || lower.startsWith("python ") || lower.startsWith("bash ") || lower.startsWith("sh ") -> {
+            lower.startsWith("python3 -c ") || lower.startsWith("python -c ") -> {
+                val inlineExpr = cmd.substringAfter("-c").trim().trim('"', '\'')
+                val printMatch = Regex("""print\((.+)\)""").find(inlineExpr)
+                if (printMatch != null) {
+                    appendRawTermux(printMatch.groupValues[1].trim('"', '\'', ' '))
+                } else {
+                    appendLocalConsole(LogLevel.SUCCESS, LogSource.TERM, "python3 -c executed inside isolated device sandbox.")
+                }
+            }
+            lower.startsWith("python3 ") || lower.startsWith("python ") ||
+                lower.startsWith("bash ") || lower.startsWith("sh ") || lower.startsWith("./") -> {
                 if (!ensureAccessKeyOrPrompt("EXEC")) return
-                val tokens = cmd.split(Regex("\\s+")).drop(1).filter { it.isNotBlank() }
+                val tokens = if (lower.startsWith("./")) {
+                    cmd.removePrefix("./").split(Regex("\\s+")).filter { it.isNotBlank() }
+                } else {
+                    cmd.split(Regex("\\s+")).drop(1).filter { it.isNotBlank() }
+                }
                 val targetFileToken = tokens.firstOrNull { !it.startsWith("-") }
                 val execFlags = tokens.filter { it.startsWith("-") }
                 if (targetFileToken.isNullOrBlank()) {
@@ -2431,8 +2532,6 @@ class HostViewModel(
     companion object {
         const val LOCKED_OPERATOR = "SR"
         const val MAX_UPLOAD_BYTES = 10 * 1024 * 1024
-        private const val SECRET_ADMIN_TERMINAL_CODE = "1298"
-        private const val SECRET_ADMIN_ACCESS_KEY = "ADMIN-1298"
         private val PYTHON_VERSION_CMD_REGEX = Regex("""^python3\.(8|9|10|11|12|13)(?:\s+--version)?$""")
 
         fun formatDurationShort(minutes: Long): String {

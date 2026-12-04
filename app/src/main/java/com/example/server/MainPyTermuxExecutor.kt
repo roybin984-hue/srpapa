@@ -64,16 +64,56 @@ object MainPyTermuxExecutor {
     }
 
     private const val BOX_WIDTH = 42
-    private const val HEX_KEY = "2ee44819e9b4598845141067b281621874d0d5d7af9d8f7e00c1e54715b7d1e3"
-    private const val DEFAULT_API_BASE = "https://100067.connect.garena.com"
-    private const val DEFAULT_MAJOR_BASE = "https://loginbp.ppmainecoonghj.com"
+    private const val VAULT_XOR_MASK = 0x55
+    private val ENC_HEX_KEY = intArrayOf(
+        0x67, 0x30, 0x30, 0x61, 0x61, 0x6D, 0x64, 0x6C,
+        0x30, 0x6C, 0x37, 0x61, 0x60, 0x6C, 0x6D, 0x6D,
+        0x61, 0x60, 0x64, 0x61, 0x64, 0x65, 0x63, 0x62,
+        0x37, 0x67, 0x6D, 0x64, 0x63, 0x67, 0x64, 0x6D,
+        0x62, 0x61, 0x31, 0x65, 0x31, 0x60, 0x31, 0x62,
+        0x34, 0x33, 0x6C, 0x31, 0x6D, 0x33, 0x62, 0x30,
+        0x65, 0x65, 0x36, 0x64, 0x30, 0x60, 0x61, 0x62,
+        0x64, 0x60, 0x37, 0x62, 0x31, 0x64, 0x30, 0x66
+    )
+    private val ENC_API_BASE = intArrayOf(
+        0x3D, 0x21, 0x21, 0x25, 0x26, 0x6F, 0x7A, 0x7A,
+        0x64, 0x65, 0x65, 0x65, 0x63, 0x62, 0x7B,
+        0x36, 0x3A, 0x3B, 0x3B, 0x30, 0x36, 0x21, 0x7B,
+        0x32, 0x34, 0x27, 0x30, 0x3B, 0x34, 0x7B,
+        0x36, 0x3A, 0x38
+    )
+    private val ENC_MAJOR_BASE = intArrayOf(
+        0x3D, 0x21, 0x21, 0x25, 0x26, 0x6F, 0x7A, 0x7A,
+        0x39, 0x3A, 0x32, 0x3C, 0x3B, 0x37, 0x25, 0x7B,
+        0x25, 0x25, 0x38, 0x34, 0x3C, 0x3B, 0x30, 0x36, 0x3A, 0x3A, 0x3B, 0x32, 0x3D, 0x3F, 0x7B,
+        0x36, 0x3A, 0x38
+    )
+    private val ENC_VER_BASE = intArrayOf(
+        0x3D, 0x21, 0x21, 0x25, 0x26, 0x6F, 0x7A, 0x7A,
+        0x23, 0x30, 0x27, 0x26, 0x3C, 0x3A, 0x3B, 0x7B,
+        0x32, 0x32, 0x22, 0x3D, 0x3C, 0x21, 0x30, 0x3D, 0x34, 0x22, 0x3E, 0x7B,
+        0x36, 0x3A, 0x38, 0x7A, 0x39, 0x3C, 0x23, 0x30, 0x7A, 0x23, 0x30, 0x27, 0x7B, 0x25, 0x3D, 0x25
+    )
+
+    private fun decodeVaultString(encoded: IntArray): String = buildString(encoded.size) {
+        for (v in encoded) {
+            append((v xor VAULT_XOR_MASK).toChar())
+        }
+    }
+
+    internal fun defaultApiBase(): String = decodeVaultString(ENC_API_BASE)
+    internal fun defaultMajorBase(): String = decodeVaultString(ENC_MAJOR_BASE)
+    internal fun liveVersionBaseUrl(): String = decodeVaultString(ENC_VER_BASE)
+    internal fun hexSigningKey(): String = decodeVaultString(ENC_HEX_KEY)
+
     private val ANSI_REGEX = Regex("""\u001B\[[0-9;]*m""")
     private val secureRandom = SecureRandom()
 
     fun isMainPyRankGloryScript(scriptText: String): Boolean {
         return scriptText.contains("01 · LAUNCH MODE") ||
             scriptText.contains("_mini_terminal_wizard") ||
-            scriptText.contains("BR RANK GLORY")
+            scriptText.contains("BR RANK GLORY") ||
+            scriptText.contains("ZX24")
     }
 
     fun visibleLength(text: String): Int {
@@ -107,9 +147,9 @@ object MainPyTermuxExecutor {
             return "${NEO.EMERALD}┃${NEO.R}${" ".repeat(pl)}$clipped${" ".repeat(pr)}${NEO.EMERALD}┃${NEO.R}"
         }
 
-        val topBar = "${NEO.EMERALD}${NEO.B}[SR]${NEO.R} ${NEO.ICE}${NEO.B}BR RANK GLORY${NEO.R} ${NEO.SLATE}│${NEO.R} ${NEO.GOLD}★ $gloryVal${NEO.R} ${NEO.SLATE}│${NEO.R} ${NEO.CYAN}$releaseVersion${NEO.R}"
-        val art1 = "${NEO.CYAN}${NEO.B}S R   T E R M H O S T${NEO.R}"
-        val sub = "${NEO.AMBER}◆${NEO.R} ${NEO.ICE}HIMANSHU DEV${NEO.R} ${NEO.SLATE}·${NEO.R} ${NEO.MINT}srgamerpro${NEO.R} ${NEO.AMBER}◆${NEO.R}"
+        val topBar = "${NEO.EMERALD}${NEO.B}[SRx]${NEO.R} ${NEO.ICE}${NEO.B}BR RANK GLORY${NEO.R} ${NEO.SLATE}│${NEO.R} ${NEO.GOLD}★ $gloryVal${NEO.R} ${NEO.SLATE}│${NEO.R} ${NEO.CYAN}$releaseVersion${NEO.R}"
+        val art1 = "${NEO.CYAN}${NEO.B}S R x   T E R M H O S T${NEO.R}"
+        val sub = "${NEO.AMBER}◆${NEO.R} ${NEO.ICE}ZX24 CORE${NEO.R} ${NEO.SLATE}·${NEO.R} ${NEO.MINT}srgamerpro${NEO.R} ${NEO.AMBER}◆${NEO.R}"
         val foot = "${NEO.SLATE}BD / IND${NEO.R}  ${NEO.EMERALD}•${NEO.R}  ${NEO.SLATE}Bio · Banner · Homer${NEO.R}"
 
         return listOf(
@@ -303,9 +343,11 @@ object MainPyTermuxExecutor {
         val reg = region.uppercase(Locale.US)
         val lang = if (reg == "IND") "hi" else "bn"
         val appv = "1.134.14"
-        val urlStr = "https://version.ggwhitehawk.com/live/ver.php?version=$appv&lang=$lang" +
+        val urlStr = "${liveVersionBaseUrl()}?version=$appv&lang=$lang" +
             "&device=android&channel=android&appstore=googleplay&region=$reg" +
             "&whitelist_version=1.3.0&whitelist_sp_version=1.0.0"
+        val majorFallback = defaultMajorBase()
+        val apiFallback = defaultApiBase()
         var conn: HttpURLConnection? = null
         try {
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
@@ -321,14 +363,14 @@ object MainPyTermuxExecutor {
             if (code == 200 && body.isNotBlank()) {
                 val json = JSONObject(body)
                 val serverUrl = json.optString("server_url", "").trim().trimEnd('/')
-                    .ifBlank { DEFAULT_MAJOR_BASE }
+                    .ifBlank { majorFallback }
                 val rel = json.optString("latest_release_version", "OB55").ifBlank { "OB55" }
                 val rv = json.optString("remote_version", appv).ifBlank { appv }
                 val gops = json.optString("gop_url", "")
                     .split(";")
                     .map { it.trim().trimEnd('/') }
                     .firstOrNull { it.isNotBlank() }
-                    ?: DEFAULT_API_BASE
+                    ?: apiFallback
                 return@withContext LiveVersionResult(
                     releaseVersion = rel,
                     remoteVersion = rv,
@@ -341,8 +383,8 @@ object MainPyTermuxExecutor {
             LiveVersionResult(
                 releaseVersion = "OB55",
                 remoteVersion = appv,
-                serverUrl = DEFAULT_MAJOR_BASE,
-                gopUrl = DEFAULT_API_BASE,
+                serverUrl = majorFallback,
+                gopUrl = apiFallback,
                 liveReachable = false,
                 statusDetail = "HTTP $code (cached OB55)"
             )
@@ -350,8 +392,8 @@ object MainPyTermuxExecutor {
             LiveVersionResult(
                 releaseVersion = "OB55",
                 remoteVersion = appv,
-                serverUrl = DEFAULT_MAJOR_BASE,
-                gopUrl = DEFAULT_API_BASE,
+                serverUrl = majorFallback,
+                gopUrl = apiFallback,
                 liveReachable = false,
                 statusDetail = e.javaClass.simpleName + ": " + (e.localizedMessage ?: "offline")
             )
@@ -370,8 +412,8 @@ object MainPyTermuxExecutor {
         }
         val password = "SR24_$passSuffix"
         val payload = """{"app_id":100067,"client_type":2,"password":"$password","source":2}"""
-        val sig = hmacSha256Hex(HEX_KEY, payload)
-        val apiBase = version.gopUrl.ifBlank { DEFAULT_API_BASE }.trimEnd('/')
+        val sig = hmacSha256Hex(hexSigningKey(), payload)
+        val apiBase = version.gopUrl.ifBlank { defaultApiBase() }.trimEnd('/')
         val hostHeader = apiBase.removePrefix("https://").removePrefix("http://").substringBefore('/')
         val ua = if (region.equals("IND", ignoreCase = true)) {
             "GarenaMSDK/4.0.44(SM-A155F ;Android 14;hi;IND;app ${version.remoteVersion} 2019118525;)"
@@ -437,9 +479,141 @@ object MainPyTermuxExecutor {
         }
     }
 
+    suspend fun probeLoginServerPing(): Pair<Int, String> = withContext(Dispatchers.IO) {
+        var conn: HttpURLConnection? = null
+        val start = System.currentTimeMillis()
+        try {
+            conn = (URL("${defaultMajorBase()}/Ping").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 4500
+                readTimeout = 4500
+            }
+            val code = conn.responseCode
+            val ms = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+            code to "HTTP $code (${ms}ms)"
+        } catch (e: Exception) {
+            val ms = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+            -1 to "${e.javaClass.simpleName} (${ms}ms)"
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    fun isGuestGeneratorScript(fileName: String, scriptText: String): Boolean =
+        fileName.equals("guest_generator.py", ignoreCase = true) ||
+            scriptText.contains("Non-Active & Fast Guest Account Generator")
+
+    fun isBrEngineScript(fileName: String, scriptText: String): Boolean =
+        fileName.equals("br_engine.py", ignoreCase = true) ||
+            scriptText.contains("SR BR RANK GLORY BOT")
+
+    fun isAutoDepsScript(fileName: String, scriptText: String): Boolean =
+        fileName.equals("auto_deps.py", ignoreCase = true) ||
+            scriptText.contains("SR24 Auto-Dependency Installer")
+
+    fun isHomorRudpScript(fileName: String, scriptText: String): Boolean =
+        fileName.equals("homor_rudp.py", ignoreCase = true) ||
+            scriptText.contains("homor_rudp.py") ||
+            scriptText.contains("_oicq_pad")
+
+    fun isMessageIdsScript(fileName: String, scriptText: String): Boolean =
+        fileName.equals("message_ids.py", ignoreCase = true) ||
+            scriptText.contains("MESSAGE_ID_TO_NAME")
+
+    fun isProtobufPb2Script(fileName: String, scriptText: String): Boolean =
+        fileName.endsWith("_pb2.py", ignoreCase = true) ||
+            scriptText.contains("GeneratedProtocolMessageType")
+
+    fun inspectMessageIdsLines(scriptText: String): List<String> {
+        val entries = Regex("""(\d+)\s*:\s*["']([^"']+)["']""")
+            .findAll(scriptText)
+            .map { it.groupValues[1] to it.groupValues[2] }
+            .toList()
+        val rows = mutableListOf(
+            "${NEO.CYAN}Parsed Entries${NEO.R} : ${NEO.EMERALD}${entries.size}${NEO.R} Garena RUDP message IDs"
+        )
+        entries.take(8).forEach { (id, name) ->
+            rows.add("${NEO.SLATE}  ${id.padStart(5)}${NEO.R} -> ${NEO.ICE}$name${NEO.R}")
+        }
+        if (entries.size > 8) {
+            rows.add("${NEO.SLATE}  ...+${entries.size - 8} more message definitions${NEO.R}")
+        }
+        return buildMiniBoxLines("MESSAGE_IDS REGISTRY", rows, NEO.CYAN)
+    }
+
+    fun inspectProtobufSchemaLines(fileName: String, scriptText: String): List<String> {
+        val msgNames = linkedSetOf<String>()
+        Regex("""([A-Za-z0-9_]+)\s*=\s*_reflection\.GeneratedProtocolMessageType\(""").findAll(scriptText)
+            .forEach { msgNames.add(it.groupValues[1]) }
+        Regex("""_sym_db\.RegisterMessage\(([A-Za-z0-9_]+)\)""").findAll(scriptText)
+            .forEach { msgNames.add(it.groupValues[1]) }
+        Regex("""DESCRIPTOR\.message_types_by_name\[['"]([A-Za-z0-9_]+)['"]\]""").findAll(scriptText)
+            .forEach { msgNames.add(it.groupValues[1]) }
+        val rows = mutableListOf(
+            "${NEO.CYAN}Schema File${NEO.R} : ${NEO.ICE}${fileName.substringAfterLast('/')}${NEO.R}",
+            "${NEO.CYAN}Messages${NEO.R}    : ${NEO.EMERALD}${msgNames.size}${NEO.R} compiled protobuf types"
+        )
+        if (msgNames.isNotEmpty()) {
+            rows.add("${NEO.SLATE}  ${msgNames.take(8).joinToString(", ")}${if (msgNames.size > 8) " ..." else ""}${NEO.R}")
+        }
+        return buildMiniBoxLines("PROTOBUF PB2 SCHEMA", rows, NEO.VIOLET)
+    }
+
+    fun inspectHomorRudpLines(
+        scriptText: String,
+        sandboxManager: TermuxSandboxManager,
+        projectFolder: String
+    ): List<String> {
+        val rounds = Regex("""_ROUNDS\s*=\s*(\d+)""").find(scriptText)?.groupValues?.getOrNull(1) ?: "16"
+        val devCount = countJsonObjectKeys(sandboxManager.readFullTextFile("devices.json", projectFolder).orEmpty())
+        val tokCount = countJsonObjectKeys(sandboxManager.readFullTextFile("token_cache.json", projectFolder).orEmpty())
+        val rows = listOf(
+            "${NEO.CYAN}Cipher${NEO.R}     : ${NEO.EMERALD}TEA-CBC ($rounds rounds) + OICQ padding${NEO.R}",
+            "${NEO.CYAN}Commands${NEO.R}   : ${NEO.ICE}RUDP Varint + Active Skill (cmd 248)${NEO.R}",
+            "${NEO.CYAN}State Files${NEO.R}: ${NEO.GOLD}devices=$devCount | token_cache=$tokCount${NEO.R}"
+        )
+        return buildMiniBoxLines("HOMOR RUDP ENGINE", rows, NEO.TEAL)
+    }
+
+    fun inspectBrEngineLines(
+        sandboxManager: TermuxSandboxManager,
+        projectFolder: String,
+        pingStatus: String
+    ): Pair<Int, List<String>> {
+        val rawAccounts = sandboxManager.readFullTextFile("accounts.json", projectFolder).orEmpty()
+        val accounts = loadAccountsFromJson(rawAccounts)
+        val devCount = countJsonObjectKeys(sandboxManager.readFullTextFile("devices.json", projectFolder).orEmpty())
+        val tokCount = countJsonObjectKeys(sandboxManager.readFullTextFile("token_cache.json", projectFolder).orEmpty())
+        val clanRaw = sandboxManager.readFullTextFile("clan_state.json", projectFolder).orEmpty()
+        val clanId = Regex(""""clan_id"\s*:\s*"?([0-9]+)"?""").find(clanRaw)?.groupValues?.getOrNull(1) ?: "unlinked"
+        val gloryVal = readGloryCount(sandboxManager, projectFolder)
+        val squads = ((accounts.size + 3) / 4).coerceAtLeast(if (accounts.isEmpty()) 0 else 1)
+
+        val rows = listOf(
+            "${NEO.CYAN}Accounts${NEO.R}    : ${NEO.EMERALD}${accounts.size}${NEO.ICE} bot(s) -> $squads BR Squad(s)${NEO.R}",
+            "${NEO.CYAN}Device/Tok${NEO.R}  : ${NEO.ICE}devices.json ($devCount) | token_cache ($tokCount)${NEO.R}",
+            "${NEO.CYAN}Clan/Glory${NEO.R}  : ${NEO.GOLD}Clan=$clanId | Glory=★ $gloryVal${NEO.R}",
+            "${NEO.CYAN}Ping Probe${NEO.R}  : ${NEO.MINT}$pingStatus${NEO.R}"
+        )
+        return accounts.size to buildMiniBoxLines("BR ENGINE RUNTIME", rows, NEO.EMERALD)
+    }
+
+    private fun countJsonObjectKeys(rawJson: String): Int {
+        if (rawJson.isBlank()) return 0
+        return runCatching {
+            val trimmed = rawJson.trim()
+            when {
+                trimmed.startsWith("{") -> JSONObject(trimmed).length()
+                trimmed.startsWith("[") -> JSONArray(trimmed).length()
+                else -> 0
+            }
+        }.getOrDefault(0)
+    }
+
     private fun hmacSha256Hex(key: String, data: String): String {
         val mac = Mac.getInstance("HmacSHA256")
         mac.init(SecretKeySpec(key.toByteArray(Charsets.UTF_8), "HmacSHA256"))
         return mac.doFinal(data.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
     }
 }
+

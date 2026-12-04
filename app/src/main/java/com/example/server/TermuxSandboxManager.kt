@@ -6,12 +6,14 @@ import com.example.data.model.SandboxInventory
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.security.MessageDigest
+import java.util.Locale
 import java.util.zip.ZipInputStream
 
 /**
  * Private Termux-compatible filesystem sandbox inside appContext.filesDir/termux_home.
- * Automatically and safely extracts uploaded ZIP archives with Zip Slip protection,
- * never writes to external/shared storage, and never loads native/DEX executable binaries.
+ * Preserves per-device isolated files across restarts unless the payload bytes changed,
+ * protects against Zip Slip, never writes to external storage, and supports real Termux shell workflows.
  */
 class TermuxSandboxManager internal constructor(
     private val sandboxRoot: File
@@ -34,6 +36,14 @@ class TermuxSandboxManager internal constructor(
     var currentRelDir: String = ""
         private set
 
+    private val sandboxEnv = linkedMapOf(
+        "USER" to "SR",
+        "NAME" to "SR",
+        "HOME" to "~/sr-sandbox",
+        "PREFIX" to "/data/data/com.termux/files/usr",
+        "TERM" to "xterm-256color"
+    )
+
     fun setDeviceId(deviceId: String) {
         val clean = deviceId.replace(Regex("[^a-zA-Z0-9_\\-]"), "_").take(48).ifBlank { "default_device" }
         deviceIsolationId = clean
@@ -53,27 +63,36 @@ class TermuxSandboxManager internal constructor(
         val workspace = File(deviceRoot, safeId)
         val isZip = TermuxScriptRunner.isZipPayload(fileName, plainBytes)
 
-        if (isZip && autoExtractZip) {
-            if (workspace.exists()) {
-                workspace.deleteRecursively()
-            }
-            workspace.mkdirs()
-            val forceFolderPrefix = if (fileName.equals(BundledPayloadPackager.BUNDLE_ZIP_NAME, ignoreCase = true) &&
-                !zipHasSingleRootFolder(plainBytes)
-            ) {
-                BundledPayloadPackager.BUNDLE_FOLDER_NAME
+        val payloadSig = computeSyncSignature(fileName, autoExtractZip, plainBytes)
+        val sigFile = File(workspace, PAYLOAD_SIG_FILE)
+        val alreadySynced = workspace.exists() &&
+            sigFile.exists() &&
+            runCatching { sigFile.readText().trim() == payloadSig }.getOrDefault(false)
+
+        if (!alreadySynced) {
+            if (isZip && autoExtractZip) {
+                if (workspace.exists()) {
+                    workspace.deleteRecursively()
+                }
+                workspace.mkdirs()
+                val forceFolderPrefix = if (fileName.equals(BundledPayloadPackager.BUNDLE_ZIP_NAME, ignoreCase = true) &&
+                    !zipHasSingleRootFolder(plainBytes)
+                ) {
+                    BundledPayloadPackager.BUNDLE_FOLDER_NAME
+                } else {
+                    ""
+                }
+                extractZipSafely(workspace, plainBytes, forceFolderPrefix)
             } else {
-                ""
+                workspace.mkdirs()
+                val cleanName = sanitizeRelPath(fileName).ifBlank { "payload.sh" }
+                val outFile = resolveInside(workspace, cleanName)
+                outFile?.let { target ->
+                    target.parentFile?.mkdirs()
+                    target.writeBytes(plainBytes)
+                }
             }
-            extractZipSafely(workspace, plainBytes, forceFolderPrefix)
-        } else {
-            workspace.mkdirs()
-            val cleanName = sanitizeRelPath(fileName).ifBlank { "payload.sh" }
-            val outFile = resolveInside(workspace, cleanName)
-            outFile?.let { target ->
-                target.parentFile?.mkdirs()
-                target.writeBytes(plainBytes)
-            }
+            runCatching { sigFile.writeText(payloadSig) }
         }
 
         val detectedProjectFolder = detectSingleTopFolder(workspace)
@@ -100,7 +119,7 @@ class TermuxSandboxManager internal constructor(
         var entryPoint: String? = null
 
         val allFiles = workspace.walkTopDown()
-            .filter { it != workspace && it.name != ".nomedia" }
+            .filter { it != workspace && !isInternalMetaFile(it.name) }
             .sortedBy { it.relativeTo(workspace).path }
             .take(MAX_LIST_FILES)
             .toList()
@@ -138,8 +157,11 @@ class TermuxSandboxManager internal constructor(
             ?.takeIf { it.isNotBlank() }
             ?: detectedProjectFolder
 
+        val sameWorkspace = currentWorkspaceDir.canonicalPath == workspace.canonicalPath
         currentWorkspaceDir = workspace
-        currentRelDir = ""
+        if (!sameWorkspace || currentRelDir.isNotBlank() && resolveInside(workspace, currentRelDir)?.isDirectory != true) {
+            currentRelDir = ""
+        }
 
         return SandboxInventory(
             fileId = fileId,
@@ -152,6 +174,40 @@ class TermuxSandboxManager internal constructor(
             files = extracted,
             previewSnippet = previewText
         )
+    }
+
+    fun scanWorkspacePythonModules(projectFolder: String = ""): List<String> {
+        val baseDir = if (projectFolder.isNotBlank()) {
+            resolveInside(currentWorkspaceDir, projectFolder)?.takeIf { it.isDirectory } ?: currentWorkspaceDir
+        } else {
+            currentWorkspaceDir
+        }
+        val pyFiles = baseDir.walkTopDown()
+            .filter { it.isFile && it.name.endsWith(".py", ignoreCase = true) }
+            .take(80)
+            .toList()
+        if (pyFiles.isEmpty()) return emptyList()
+
+        val localModuleNames = pyFiles.map { it.nameWithoutExtension }.toSet()
+        val foundImports = linkedSetOf<String>()
+        for (f in pyFiles) {
+            val content = runCatching { f.readText(Charsets.UTF_8) }.getOrNull() ?: continue
+            TermuxScriptRunner.collectImportedModules(content, localModuleNames, foundImports)
+        }
+        return foundImports.toList()
+    }
+
+    fun listWorkspaceScripts(projectFolder: String = ""): List<String> {
+        val baseDir = if (projectFolder.isNotBlank()) {
+            resolveInside(currentWorkspaceDir, projectFolder)?.takeIf { it.isDirectory } ?: currentWorkspaceDir
+        } else {
+            currentWorkspaceDir
+        }
+        return baseDir.walkTopDown()
+            .filter { it.isFile && !isInternalMetaFile(it.name) }
+            .map { it.relativeTo(currentWorkspaceDir).path.replace('\\', '/') }
+            .sorted()
+            .toList()
     }
 
     fun enterProjectDirectory(folderRel: String): String {
@@ -172,6 +228,14 @@ class TermuxSandboxManager internal constructor(
         target.parentFile?.mkdirs()
         target.writeText(content, Charsets.UTF_8)
         return true
+    }
+
+    private fun computeSyncSignature(fileName: String, autoExtractZip: Boolean, bytes: ByteArray): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        md.update(fileName.toByteArray(Charsets.UTF_8))
+        md.update(if (autoExtractZip) 1 else 0)
+        md.update(bytes)
+        return md.digest().joinToString("") { "%02x".format(it) }
     }
 
     private fun zipHasSingleRootFolder(zipBytes: ByteArray): Boolean {
@@ -199,7 +263,7 @@ class TermuxSandboxManager internal constructor(
     }
 
     private fun detectSingleTopFolder(workspace: File): String {
-        val children = workspace.listFiles { f -> f.name != ".nomedia" }.orEmpty()
+        val children = workspace.listFiles { f -> !isInternalMetaFile(f.name) }.orEmpty()
         return if (children.size == 1 && children[0].isDirectory) {
             children[0].name
         } else {
@@ -251,12 +315,63 @@ class TermuxSandboxManager internal constructor(
         return if (currentRelDir.isBlank()) base else "$base/$currentRelDir"
     }
 
+    fun splitCommandChain(rawCommand: String): List<String> {
+        val result = mutableListOf<String>()
+        val cur = StringBuilder()
+        var quote: Char? = null
+        var i = 0
+        while (i < rawCommand.length) {
+            val ch = rawCommand[i]
+            if (quote != null) {
+                if (ch == quote) quote = null
+                cur.append(ch)
+                i++
+                continue
+            }
+            if (ch == '\'' || ch == '"') {
+                quote = ch
+                cur.append(ch)
+                i++
+                continue
+            }
+            if (ch == '&' && i + 1 < rawCommand.length && rawCommand[i + 1] == '&') {
+                val seg = cur.toString().trim()
+                if (seg.isNotEmpty()) result.add(seg)
+                cur.clear()
+                i += 2
+                continue
+            }
+            if (ch == ';') {
+                val seg = cur.toString().trim()
+                if (seg.isNotEmpty()) result.add(seg)
+                cur.clear()
+                i++
+                continue
+            }
+            cur.append(ch)
+            i++
+        }
+        val tail = cur.toString().trim()
+        if (tail.isNotEmpty()) result.add(tail)
+        return result
+    }
+
     fun executeShellCommand(rawCommand: String): List<String>? {
-        val cmd = rawCommand.trim()
+        val chain = splitCommandChain(rawCommand.trim())
+        if (chain.isEmpty()) return emptyList()
+        val combinedOut = mutableListOf<String>()
+        for (segment in chain) {
+            val out = executeSingleShellCommand(segment) ?: return null
+            combinedOut.addAll(out)
+        }
+        return combinedOut
+    }
+
+    private fun executeSingleShellCommand(cmd: String): List<String>? {
         if (cmd.isEmpty()) return emptyList()
         val parts = tokenizeCommand(cmd)
         if (parts.isEmpty()) return emptyList()
-        val bin = parts[0]
+        val bin = parts[0].lowercase(Locale.US)
         val args = parts.drop(1)
         val cwd = currentActiveDir()
 
@@ -276,7 +391,29 @@ class TermuxSandboxManager internal constructor(
                     "python", "python3" -> listOf("/data/data/com.termux/files/usr/bin/python3")
                     "pip", "pip3" -> listOf("/data/data/com.termux/files/usr/bin/pip3")
                     "bash", "sh" -> listOf("/data/data/com.termux/files/usr/bin/bash")
+                    "curl" -> listOf("/data/data/com.termux/files/usr/bin/curl")
                     else -> listOf("$target: not found in sandbox PATH")
+                }
+            }
+            "termux-info" -> listOf(
+                "SR TermHost Sandbox (Termux-compatible)",
+                "Prefix: /data/data/com.termux/files/usr",
+                "Arch: aarch64 | Sandbox: $deviceIsolationId",
+                "CWD: ${getCurrentPromptDir()} | Operator: SR"
+            )
+            "export" -> {
+                val expr = args.joinToString(" ").trim()
+                if ('=' in expr) {
+                    val k = expr.substringBefore('=').trim()
+                    val v = expr.substringAfter('=').trim().trim('"', '\'')
+                    if (k.matches(Regex("[A-Za-z_][A-Za-z0-9_]*"))) {
+                        sandboxEnv[k] = v
+                        listOf("export $k=$v")
+                    } else {
+                        listOf("bash: export: `$expr': not a valid identifier")
+                    }
+                } else {
+                    sandboxEnv.entries.map { "declare -x ${it.key}=\"${it.value}\"" }
                 }
             }
             "df" -> {
@@ -289,30 +426,56 @@ class TermuxSandboxManager internal constructor(
                 val maxMb = rt.maxMemory() / (1024 * 1024)
                 listOf("              total        used        free", "Mem:          ${maxMb}M        ${(maxMb - freeMb).coerceAtLeast(1)}M        ${freeMb}M")
             }
-            "ls", "ll" -> {
-                val detailed = bin == "ll" || args.any { it.contains("l") }
+            "du" -> {
                 val targetArg = args.firstOrNull { !it.startsWith("-") }
                 val dir = if (targetArg != null) resolveInside(cwd, targetArg) ?: cwd else cwd
-                val items = dir.listFiles { f -> f.name != ".nomedia" }
+                val totalBytes = dir.walkTopDown()
+                    .filter { it.isFile && !isInternalMetaFile(it.name) }
+                    .sumOf { it.length() }
+                val kb = (totalBytes / 1024L).coerceAtLeast(1L)
+                listOf("${kb}K\t${dir.name}")
+            }
+            "stat" -> {
+                val name = args.firstOrNull { !it.startsWith("-") }
+                    ?: return listOf("stat: missing operand")
+                val target = resolveTargetFileOrFallback(cwd, name)
+                if (target == null || !target.exists()) {
+                    listOf("stat: cannot stat '$name': No such file or directory")
+                } else {
+                    listOf(
+                        "  File: ${target.name}",
+                        "  Size: ${target.length()} bytes (${if (target.isDirectory) "directory" else "regular file"})",
+                        "Access: (0600/-rw-------)  Uid: (10298/SR)  Gid: (10298/SR)"
+                    )
+                }
+            }
+            "ls", "ll", "la" -> {
+                val detailed = bin == "ll" || args.any { it.contains("l") }
+                val showHidden = bin == "la" || args.any { it.contains("a") }
+                val targetArg = args.firstOrNull { !it.startsWith("-") }
+                val dir = if (targetArg != null) resolveInside(cwd, targetArg) ?: cwd else cwd
+                val items = dir.listFiles { f ->
+                    f.name != ".nomedia" && (showHidden || f.name != PAYLOAD_SIG_FILE)
+                }
                     ?.sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase() }))
                     .orEmpty()
                 if (items.isEmpty()) {
                     listOf("(empty directory)")
                 } else if (detailed) {
-                    items.take(40).map { f ->
+                    items.take(60).map { f ->
                         val perm = if (f.isDirectory) "drwxr-xr-x" else "-rw-------"
                         val size = if (f.isDirectory) 4096L else f.length()
                         "$perm 1 SR SR ${size.toString().padStart(7)} ${f.name}${if (f.isDirectory) "/" else ""}"
                     }
                 } else {
-                    listOf(items.take(40).joinToString("   ") { if (it.isDirectory) "${it.name}/" else it.name })
+                    listOf(items.take(60).joinToString("   ") { if (it.isDirectory) "${it.name}/" else it.name })
                 }
             }
             "tree" -> {
                 val entries = cwd.walkTopDown()
-                    .filter { it != cwd && it.name != ".nomedia" }
+                    .filter { it != cwd && !isInternalMetaFile(it.name) }
                     .sortedBy { it.relativeTo(cwd).path }
-                    .take(45)
+                    .take(60)
                     .toList()
                 if (entries.isEmpty()) {
                     listOf("(empty workspace)")
@@ -338,6 +501,7 @@ class TermuxSandboxManager internal constructor(
                     }
                     else -> {
                         val candidate = resolveInside(cwd, destArg)
+                            ?: resolveInside(currentWorkspaceDir, destArg)
                         if (candidate != null && candidate.exists() && candidate.isDirectory) {
                             currentRelDir = candidate.relativeTo(currentWorkspaceDir).path.replace('\\', '/')
                             listOf("cwd -> ${getCurrentPromptDir()}")
@@ -362,30 +526,48 @@ class TermuxSandboxManager internal constructor(
                 listOf("Updated '${target.name}'")
             }
             "cat", "head", "tail" -> {
-                val name = args.firstOrNull { !it.startsWith("-") }
-                    ?: return listOf("$bin: missing file operand")
-                val target = resolveInside(cwd, name)
+                var lineLimit = if (bin == "cat") 120 else 20
+                var i = 0
+                var targetName: String? = null
+                while (i < args.size) {
+                    val a = args[i]
+                    if (a == "-n" && i + 1 < args.size) {
+                        lineLimit = args[i + 1].toIntOrNull()?.coerceIn(1, 200) ?: lineLimit
+                        i += 2
+                    } else if (a.startsWith("-") && a.drop(1).all { it.isDigit() }) {
+                        lineLimit = a.drop(1).toIntOrNull()?.coerceIn(1, 200) ?: lineLimit
+                        i++
+                    } else if (!a.startsWith("-") && targetName == null) {
+                        targetName = a
+                        i++
+                    } else {
+                        i++
+                    }
+                }
+                val name = targetName ?: return listOf("$bin: missing file operand")
+                val target = resolveTargetFileOrFallback(cwd, name)
                 if (target == null || !target.exists() || target.isDirectory) {
                     listOf("$bin: $name: No such file")
                 } else {
-                    val allLines = readTextPreview(target, 6000).lines()
+                    val allLines = readTextPreview(target, 24000).lines()
                     when (bin) {
-                        "head" -> allLines.take(20)
-                        "tail" -> allLines.takeLast(20)
-                        else -> allLines.take(80)
+                        "head" -> allLines.take(lineLimit)
+                        "tail" -> allLines.takeLast(lineLimit)
+                        else -> allLines.take(lineLimit)
                     }
                 }
             }
             "grep" -> {
-                if (args.size < 2) {
+                val nonFlags = args.filter { !it.startsWith("-") }
+                if (nonFlags.size < 2) {
                     listOf("Usage: grep <pattern> <file>")
                 } else {
-                    val pat = args[0]
-                    val target = resolveInside(cwd, args[1])
+                    val pat = nonFlags[0]
+                    val target = resolveTargetFileOrFallback(cwd, nonFlags[1])
                     if (target == null || !target.exists() || target.isDirectory) {
-                        listOf("grep: ${args[1]}: No such file")
+                        listOf("grep: ${nonFlags[1]}: No such file")
                     } else {
-                        val matches = readTextPreview(target, 12000).lines()
+                        val matches = readTextPreview(target, 24000).lines()
                             .mapIndexedNotNull { idx, line ->
                                 if (line.contains(pat, ignoreCase = true)) "${idx + 1}:$line" else null
                             }
@@ -395,23 +577,23 @@ class TermuxSandboxManager internal constructor(
                 }
             }
             "find" -> {
-                val filter = args.firstOrNull { !it.startsWith("-") }.orEmpty()
+                val filter = args.firstOrNull { !it.startsWith("-") && it != "." }.orEmpty()
                 val found = cwd.walkTopDown()
-                    .filter { it != cwd && it.name != ".nomedia" }
+                    .filter { it != cwd && !isInternalMetaFile(it.name) }
                     .map { "./" + it.relativeTo(cwd).path.replace('\\', '/') }
                     .filter { filter.isBlank() || it.contains(filter, ignoreCase = true) }
-                    .take(50)
+                    .take(60)
                     .toList()
                 if (found.isEmpty()) listOf("(no files found)") else found
             }
             "wc" -> {
                 val name = args.firstOrNull { !it.startsWith("-") }
                     ?: return listOf("wc: missing file operand")
-                val target = resolveInside(cwd, name)
+                val target = resolveTargetFileOrFallback(cwd, name)
                 if (target == null || !target.exists() || target.isDirectory) {
                     listOf("wc: $name: No such file")
                 } else {
-                    val text = readTextPreview(target, 16000)
+                    val text = readTextPreview(target, 250_000)
                     val linesCount = text.lines().size
                     val wordsCount = text.trim().split(Regex("\\s+")).count { it.isNotEmpty() }
                     listOf("  $linesCount  $wordsCount ${target.length()} ${target.name}")
@@ -419,7 +601,7 @@ class TermuxSandboxManager internal constructor(
             }
             "chmod" -> {
                 val targetArg = args.lastOrNull() ?: return listOf("chmod: missing operand")
-                val target = resolveInside(cwd, targetArg)
+                val target = resolveTargetFileOrFallback(cwd, targetArg)
                 if (target != null && target.exists()) {
                     listOf("mode of '${target.name}' updated inside SR sandbox")
                 } else {
@@ -430,7 +612,7 @@ class TermuxSandboxManager internal constructor(
                 if (args.size < 2) {
                     listOf("Usage: cp <source> <dest>")
                 } else {
-                    val src = resolveInside(cwd, args[0])
+                    val src = resolveTargetFileOrFallback(cwd, args[0])
                     val dst = resolveInside(cwd, args[1])
                     if (src == null || !src.exists() || src.isDirectory || dst == null) {
                         listOf("cp: cannot copy '${args[0]}'")
@@ -442,11 +624,12 @@ class TermuxSandboxManager internal constructor(
                 }
             }
             "echo" -> {
-                val text = cmd.removePrefix("echo").trim()
-                    .replace("\$USER", "SR")
-                    .replace("\$NAME", "SR")
-                    .replace("\$HOME", "~/sr-sandbox")
-                listOf(text.trim('"', '\''))
+                var text = cmd.removePrefix("echo").removePrefix("ECHO").trim()
+                    .trim('"', '\'')
+                for ((k, v) in sandboxEnv) {
+                    text = text.replace("\$$k", v).replace("\${$k}", v)
+                }
+                listOf(text)
             }
             "date" -> listOf(java.util.Date().toString())
             "rm" -> listOf("[PROTECTED] Vault files are delete-protected. Manage files via Admin Panel.")
@@ -459,7 +642,7 @@ class TermuxSandboxManager internal constructor(
             ?.takeIf { it.exists() && !it.isDirectory }
             ?: resolveInside(currentWorkspaceDir, relPath)?.takeIf { it.exists() && !it.isDirectory }
             ?: return null
-        return readTextPreview(target, 6000)
+        return readTextPreview(target, 8000)
     }
 
     fun resolveFileInActiveOrProject(relPath: String, projectFolder: String = ""): File? {
@@ -478,6 +661,13 @@ class TermuxSandboxManager internal constructor(
                 ?.let { return it }
         }
         return null
+    }
+
+    private fun resolveTargetFileOrFallback(cwd: File, relPath: String): File? {
+        val clean = sanitizeRelPath(relPath)
+        if (clean.isBlank()) return null
+        resolveInside(cwd, clean)?.takeIf { it.exists() }?.let { return it }
+        return resolveFileInActiveOrProject(clean)
     }
 
     fun readFullTextFile(
@@ -528,7 +718,7 @@ class TermuxSandboxManager internal constructor(
     private fun readTextPreview(file: File, maxChars: Int): String {
         return try {
             val raw = file.inputStream().use { input ->
-                val buf = ByteArray(minOf(maxChars * 2, 16384))
+                val buf = ByteArray(minOf(maxChars * 2, 32768))
                 val read = input.read(buf)
                 if (read <= 0) return ""
                 String(buf, 0, read, Charsets.UTF_8)
@@ -565,6 +755,10 @@ class TermuxSandboxManager internal constructor(
         return lower.endsWith(".dex") || lower.endsWith(".jar") || lower.endsWith(".so") || lower.endsWith(".apk")
     }
 
+    private fun isInternalMetaFile(name: String): Boolean {
+        return name == ".nomedia" || name == PAYLOAD_SIG_FILE
+    }
+
     private fun tokenizeCommand(cmd: String): List<String> {
         val result = mutableListOf<String>()
         val cur = StringBuilder()
@@ -592,5 +786,6 @@ class TermuxSandboxManager internal constructor(
         private const val MAX_ZIP_ENTRIES = 512
         private const val MAX_LIST_FILES = 120
         private const val MAX_EXTRACT_TOTAL_BYTES = 25L * 1024L * 1024L
+        private const val PAYLOAD_SIG_FILE = ".sr_payload_sha"
     }
 }

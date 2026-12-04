@@ -9,6 +9,7 @@ import com.example.data.model.HostedFile
 import com.example.data.model.LogLevel
 import com.example.data.model.LogSource
 import com.example.data.model.TerminalLogEntry
+import com.example.security.AccessKeyValidator
 import com.example.security.EncryptedEnvelope
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
@@ -267,7 +268,16 @@ class FirestoreHostRepository(
 
             val ref = db.collection("users").document(uid)
                 .collection("config").document(CONFIG_DOC_ID)
-            ref.update(updates).await()
+            try {
+                ref.update(updates).await()
+            } catch (e: FirebaseFirestoreException) {
+                if (e.code == FirebaseFirestoreException.Code.NOT_FOUND) {
+                    ensureDefaultConfig(uid).getOrThrow()
+                    ref.update(updates).await()
+                } else {
+                    throw e
+                }
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -296,6 +306,8 @@ class FirestoreHostRepository(
             require(sizeBytes in 0L..MAX_UPLOAD_BYTES) { "File exceeds 10 MB encrypted vault limit" }
             require(envelope.ciphertextBase64.isNotEmpty()) { "Encrypted payload is empty" }
             require(envelope.sha256Hex.length == 64) { "Invalid SHA-256 digest" }
+
+            ensureDefaultConfig(uid).getOrThrow()
 
             val targetCol = if (isShared) {
                 db.collection("sharedPayloads")
@@ -327,9 +339,30 @@ class FirestoreHostRepository(
                 }
             }
 
+            val prevSharedDocs = if (isShared) {
+                runCatching {
+                    db.collection("sharedPayloads")
+                        .whereEqualTo("uploadedBy", uid)
+                        .get()
+                        .await()
+                        .documents
+                }.getOrDefault(emptyList())
+            } else {
+                emptyList()
+            }
+
             val batch = db.batch()
 
-            if (!isShared) {
+            if (isShared) {
+                for (oldDoc in prevSharedDocs) {
+                    if (oldDoc.id != fileId && oldDoc.getBoolean("active") == true) {
+                        batch.update(
+                            oldDoc.reference,
+                            mapOf("active" to false, "updatedAt" to FieldValue.serverTimestamp())
+                        )
+                    }
+                }
+            } else {
                 val personalCol = db.collection("users").document(uid).collection("hostedFiles")
                 for (oldId in existingFileIdsToDeactivate) {
                     if (oldId != fileId && oldId.matches(ID_REGEX) && !oldId.startsWith(SHARED_PREFIX)) {
@@ -445,12 +478,14 @@ class FirestoreHostRepository(
         durationMinutes: Long,
         maxDevices: Long
     ): Result<AccessKey> {
-        val cleanCode = code.trim().uppercase()
+        val cleanCode = AccessKeyValidator.normalize(code)
         val docPath = "accessKeys/$cleanCode"
         return try {
             val uid = requireUserId()
             check(uid == userId) { "Signed-in user mismatch." }
-            require(cleanCode.matches(ACCESS_KEY_REGEX)) { "Invalid access key format (A-Z, 0-9, -)" }
+            AccessKeyValidator.validationErrorOrNull(cleanCode)?.let { msg ->
+                return Result.failure(IllegalArgumentException(msg))
+            }
             require(durationMinutes in 1L..525600L) { "Duration must be 1..525600 minutes" }
             require(maxDevices in 0L..1000L) { "Device limit must be 0..1000 (0 = unlimited)" }
 
@@ -554,54 +589,57 @@ class FirestoreHostRepository(
     }
 
     suspend fun activateAccessKey(userId: String, rawCode: String, deviceId: String): Result<AccessKeySession> {
-        val cleanCode = rawCode.trim().uppercase()
+        val cleanCode = AccessKeyValidator.normalize(rawCode)
         val docPath = "accessKeys/$cleanCode"
         return try {
             val uid = requireUserId()
             check(uid == userId) { "Signed-in user mismatch." }
-            require(cleanCode.matches(ACCESS_KEY_REGEX)) { "Invalid access key format" }
+            AccessKeyValidator.validationErrorOrNull(cleanCode)?.let { msg ->
+                return Result.failure(IllegalArgumentException(msg))
+            }
 
             val keyRef = db.collection("accessKeys").document(cleanCode)
-            val snap = keyRef.get().await()
-            if (!snap.exists()) {
-                return Result.failure(IllegalArgumentException("Access key '$cleanCode' not found"))
-            }
-            val key = snap.toObject(AccessKey::class.java)
-                ?: return Result.failure(IllegalStateException("Invalid access key record"))
+            val session = db.runTransaction { tx ->
+                val snap = tx.get(keyRef)
+                if (!snap.exists()) {
+                    throw IllegalArgumentException("Access key '$cleanCode' not found")
+                }
+                val key = snap.toObject(AccessKey::class.java)
+                    ?: throw IllegalStateException("Invalid access key record")
 
-            if (key.revoked) {
-                return Result.failure(IllegalStateException("Access key '$cleanCode' has been revoked"))
-            }
-            val now = System.currentTimeMillis()
-            if (key.expiresAtMillis > 0L && now >= key.expiresAtMillis) {
-                return Result.failure(IllegalStateException("Access key '$cleanCode' has expired"))
-            }
+                if (key.revoked) {
+                    throw IllegalStateException("Access key '$cleanCode' has been revoked by Admin")
+                }
+                val now = System.currentTimeMillis()
+                if (key.expiresAtMillis > 0L && now >= key.expiresAtMillis) {
+                    throw IllegalStateException("Access key '$cleanCode' has expired")
+                }
 
-            val alreadyBound = deviceId in key.boundDevices
-            if (!alreadyBound && key.maxDevices > 0L && key.boundDevices.size >= key.maxDevices) {
-                return Result.failure(
-                    IllegalStateException("Device limit reached (${key.boundDevices.size}/${key.maxDevices} devices)")
+                val alreadyBound = deviceId in key.boundDevices
+                if (!alreadyBound && key.maxDevices > 0L && key.boundDevices.size >= key.maxDevices) {
+                    throw IllegalStateException(
+                        "Device already full! Limit reached (${key.boundDevices.size}/${key.maxDevices} devices). Ask Admin to reset or increase limit."
+                    )
+                }
+
+                val activatedAt = if (key.activatedAtMillis > 0L) key.activatedAtMillis else now
+                val expiresAt = if (key.expiresAtMillis > 0L) {
+                    key.expiresAtMillis
+                } else {
+                    now + key.durationMinutes * 60_000L
+                }
+                val newDevices = if (alreadyBound) key.boundDevices else key.boundDevices + deviceId
+
+                tx.update(
+                    keyRef,
+                    mapOf(
+                        "boundDevices" to newDevices,
+                        "activatedAtMillis" to activatedAt,
+                        "expiresAtMillis" to expiresAt,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
                 )
-            }
 
-            val activatedAt = if (key.activatedAtMillis > 0L) key.activatedAtMillis else now
-            val expiresAt = if (key.expiresAtMillis > 0L) {
-                key.expiresAtMillis
-            } else {
-                now + key.durationMinutes * 60_000L
-            }
-            val newDevices = if (alreadyBound) key.boundDevices else key.boundDevices + deviceId
-
-            keyRef.update(
-                mapOf(
-                    "boundDevices" to newDevices,
-                    "activatedAtMillis" to activatedAt,
-                    "expiresAtMillis" to expiresAt,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-
-            Result.success(
                 AccessKeySession(
                     code = key.code,
                     label = key.label,
@@ -612,21 +650,28 @@ class FirestoreHostRepository(
                     activatedAtMillis = activatedAt,
                     expiresAtMillis = expiresAt
                 )
-            )
+            }.await()
+
+            Result.success(session)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.WRITE, docPath)
+            if (e is FirebaseFirestoreException) {
+                handleFirestoreError(e, OperationType.WRITE, docPath)
+            }
             Result.failure(e)
         }
     }
 
     suspend fun validateSession(userId: String, code: String, deviceId: String): Result<AccessKeySession> {
-        val cleanCode = code.trim().uppercase()
+        val cleanCode = AccessKeyValidator.normalize(code)
         val docPath = "accessKeys/$cleanCode"
         return try {
             val uid = requireUserId()
             check(uid == userId) { "Signed-in user mismatch." }
+            AccessKeyValidator.validationErrorOrNull(cleanCode)?.let { msg ->
+                return Result.failure(IllegalArgumentException(msg))
+            }
             val snap = db.collection("accessKeys").document(cleanCode).get().await()
             if (!snap.exists()) {
                 return Result.failure(IllegalStateException("Access key deleted"))
@@ -640,9 +685,7 @@ class FirestoreHostRepository(
             if (key.expiresAtMillis > 0L && now >= key.expiresAtMillis) {
                 return Result.failure(IllegalStateException("Access key expired"))
             }
-            if (deviceId !in key.boundDevices) {
-                return Result.failure(IllegalStateException("Device binding reset by Admin"))
-            }
+            // Note: Do NOT log out already-authenticated devices if Admin cleared boundDevices via Reset.
             Result.success(
                 AccessKeySession(
                     code = key.code,
@@ -700,6 +743,5 @@ class FirestoreHostRepository(
         private const val CHUNKED_MARKER = "CHUNKED"
         private const val SHARED_PREFIX = "shared_"
         private val ID_REGEX = Regex("^[a-zA-Z0-9_\\-]+$")
-        private val ACCESS_KEY_REGEX = Regex("^[A-Z0-9\\-]{3,40}$")
     }
 }

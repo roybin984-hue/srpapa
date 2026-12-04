@@ -861,7 +861,7 @@ internal fun AdminAccessKeysSection(
             Column(modifier = Modifier.weight(1f)) {
                 Text("Access Key Generator & Devices", style = MaterialTheme.typography.titleSmall, color = CyanSecondary)
                 Text(
-                    text = "${activeKeys.size} active / ${accessKeys.size} total • Isolated device sessions",
+                    text = "${activeKeys.size} active / ${accessKeys.size} total • App generates SR-GAMER- keys • Firebase saves",
                     style = MaterialTheme.typography.labelSmall,
                     color = TextSecondary
                 )
@@ -935,7 +935,8 @@ internal fun AdminAccessKeysSection(
                 listOf(
                     "1 Dev" to "1",
                     "2 Dev" to "2",
-                    "5 Dev" to "5",
+                    "10 Dev" to "10",
+                    "100 Dev" to "100",
                     "Unlimited" to "0"
                 ).forEach { (label, devs) ->
                     val selected = maxDevicesText == devs
@@ -1046,12 +1047,18 @@ internal fun AdminAccessKeysSection(
             modifier = Modifier.padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text("Custom Access Key", style = MaterialTheme.typography.labelLarge, color = CyanSecondary)
+            Text("Custom Access Key (Prefix: SR-GAMER-)", style = MaterialTheme.typography.labelLarge, color = CyanSecondary)
+            val customInvalid = customKeyInput.isNotBlank() &&
+                com.example.security.AccessKeyValidator.validationErrorOrNull(customKeyInput) != null
             OutlinedTextField(
                 value = customKeyInput,
                 onValueChange = { customKeyInput = it.uppercase().take(40) },
-                label = { Text("Custom Key Code (e.g. SR-VIP-900)") },
-                placeholder = { Text("Blank = random SR-KEY-...") },
+                label = { Text("Key Code (Starts with SR-GAMER-)") },
+                placeholder = { Text("Blank = random SR-GAMER-...") },
+                isError = customInvalid,
+                supportingText = if (customInvalid) {
+                    { Text("Must start with SR-GAMER- followed by 4+ A-Z/0-9 chars") }
+                } else null,
                 singleLine = true,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1211,7 +1218,7 @@ internal fun AdminAccessKeysSection(
                             onClick = { onResetDevices(key.code) },
                             modifier = Modifier.size(48.dp)
                         ) {
-                            Icon(Icons.Filled.Refresh, contentDescription = "Reset Bound Devices", tint = CyanSecondary)
+                            Icon(Icons.Filled.Refresh, contentDescription = "Reset Device Slots (Keep Active Logins)", tint = CyanSecondary)
                         }
                         IconButton(
                             onClick = { onRevokeKey(key.code, !key.revoked) },

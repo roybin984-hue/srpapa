@@ -7,56 +7,46 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 /**
- * Packages the bundled Termux/Python runtime files from assets/sr_bundle
- * into an in-memory ZIP archive inside a single project folder (SR-BR-GLORY/)
- * for automatic vault seeding and isolated device extraction.
+ * Packages Admin-selected files into an in-memory ZIP archive inside a single
+ * project folder (SR-BR-GLORY/) for encrypted Firebase sharedPayloads upload.
+ * Zero bot runtime files are bundled inside the APK itself.
  */
 object BundledPayloadPackager {
 
-    const val BUNDLE_ASSET_DIR = "sr_bundle"
     const val BUNDLE_FOLDER_NAME = "SR-BR-GLORY"
     const val BUNDLE_ZIP_NAME = "sr_br_glory_pack.zip"
     const val BUNDLE_FILE_ID = "sr_bundled_br_glory_pack"
+    private val HASH_SUFFIX_REGEX = Regex("""_[0-9a-fA-F]{8}(?=\.[^.]+$)""")
 
-    fun listBundledAssetNames(context: Context): List<String> {
-        return try {
-            context.assets.list(BUNDLE_ASSET_DIR)
-                ?.filter { it.isNotBlank() }
-                ?.sorted()
-                .orEmpty()
-        } catch (_: Exception) {
-            emptyList()
-        }
+    fun listBundledAssetNames(@Suppress("UNUSED_PARAMETER") context: Context): List<String> = emptyList()
+
+    fun buildZipArchive(@Suppress("UNUSED_PARAMETER") context: Context): ByteArray? = null
+
+    fun sanitizePickedFileName(rawName: String): String {
+        val base = rawName.replace('\\', '/').substringAfterLast('/').trim()
+        val stripped = HASH_SUFFIX_REGEX.replace(base, "")
+        return stripped.ifBlank { "payload.py" }
     }
 
-    fun buildZipArchive(context: Context): ByteArray? {
-        val names = listBundledAssetNames(context)
-        if (names.isEmpty()) return null
-        return try {
-            val out = ByteArrayOutputStream()
-            val buffer = ByteArray(16 * 1024)
-            var packed = 0
-            ZipOutputStream(out).use { zos ->
-                zos.putNextEntry(ZipEntry("$BUNDLE_FOLDER_NAME/"))
+    fun packageFilesIntoZip(
+        files: List<Pair<String, ByteArray>>,
+        folderName: String = BUNDLE_FOLDER_NAME
+    ): ByteArray {
+        val out = ByteArrayOutputStream()
+        val seenNames = mutableSetOf<String>()
+        ZipOutputStream(out).use { zos ->
+            val cleanFolder = folderName.trim('/').ifBlank { BUNDLE_FOLDER_NAME }
+            zos.putNextEntry(ZipEntry("$cleanFolder/"))
+            zos.closeEntry()
+            for ((rawName, bytes) in files) {
+                val cleanName = sanitizePickedFileName(rawName)
+                if (!seenNames.add(cleanName.lowercase())) continue
+                zos.putNextEntry(ZipEntry("$cleanFolder/$cleanName"))
+                zos.write(bytes)
                 zos.closeEntry()
-                for (name in names) {
-                    val assetPath = "$BUNDLE_ASSET_DIR/$name"
-                    context.assets.open(assetPath).use { input ->
-                        zos.putNextEntry(ZipEntry("$BUNDLE_FOLDER_NAME/$name"))
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read <= 0) break
-                            zos.write(buffer, 0, read)
-                        }
-                        zos.closeEntry()
-                        packed++
-                    }
-                }
             }
-            if (packed > 0) out.toByteArray() else null
-        } catch (_: Exception) {
-            null
         }
+        return out.toByteArray()
     }
 
     fun sha256Hex(bytes: ByteArray): String =

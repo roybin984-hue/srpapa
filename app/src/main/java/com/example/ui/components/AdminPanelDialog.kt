@@ -64,6 +64,7 @@ import com.example.data.model.AdminPayloadPolicy
 import com.example.data.model.HostConfig
 import com.example.data.model.HostedFile
 import com.example.data.model.SandboxInventory
+import com.example.server.BundledPayloadPackager
 import com.example.server.ParsedRunnerPlan
 import com.example.server.PreviewInteractiveStep
 import com.example.ui.theme.AmberContainer
@@ -131,11 +132,20 @@ fun AdminPanelDialog(
     var aiPromptInput by remember { mutableStateOf("") }
 
     val filePickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        if (uri != null) {
-            readPickedAdminFile(context, uri)?.let { (name, mime, bytes) ->
-                onUploadFileBytes(name, mime, bytes)
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris: List<Uri> ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        if (uris.size == 1) {
+            readPickedAdminFile(context, uris.first())?.let { (name, mime, bytes) ->
+                onUploadFileBytes(BundledPayloadPackager.sanitizePickedFileName(name), mime, bytes)
+            }
+        } else {
+            val entries = uris.mapNotNull { uri ->
+                readPickedAdminFile(context, uri)?.let { (name, _, bytes) -> name to bytes }
+            }
+            if (entries.isNotEmpty()) {
+                val zipBytes = BundledPayloadPackager.packageFilesIntoZip(entries)
+                onUploadFileBytes(BundledPayloadPackager.BUNDLE_ZIP_NAME, "application/zip", zipBytes)
             }
         }
     }
@@ -265,7 +275,7 @@ fun AdminPanelDialog(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = "Supports .zip, .py, .sh (5 MB+ up to 10 MB encrypted vault).",
+                                    text = "Pick .zip or multiple .py/.json/.txt files (encrypted in Cloud Vault, zero files stored in APK).",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = CyanSecondary,
                                     modifier = Modifier.weight(1f)

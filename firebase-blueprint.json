@@ -206,7 +206,7 @@
     },
     "AccessKey": {
       "title": "AccessKey",
-      "description": "Admin-generated timed and device-limited access key (e.g. SR-KEY-8K4X9P).",
+      "description": "Admin-generated timed and device-limited access key (e.g. SR-GAMER-8K4X9P).",
       "type": "object",
       "properties": {
         "code": {

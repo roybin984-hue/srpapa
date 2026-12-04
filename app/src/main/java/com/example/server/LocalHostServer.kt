@@ -10,13 +10,16 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.BufferedReader
+import java.io.File
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URL
+import java.net.URLDecoder
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
 
 data class MountedPayload(
@@ -51,7 +54,14 @@ class LocalHostServer(
     @Volatile
     var maintenanceMessage: String = "System under scheduled maintenance by SR"
 
+    @Volatile
+    private var workspaceDir: File? = null
+
     private val mountedPayloadRef = AtomicReference<MountedPayload?>(null)
+
+    fun setWorkspaceDir(dir: File?) {
+        workspaceDir = dir
+    }
 
     fun mountPayload(payload: MountedPayload?) {
         val old = mountedPayloadRef.getAndSet(payload)
@@ -60,7 +70,7 @@ class LocalHostServer(
             onServerLog(
                 LogLevel.SUCCESS,
                 LogSource.HOST,
-                "Mounted sole hosted payload '${payload.fileName}' (${payload.bytes.size} B, sha256:${payload.sha256Hex.take(12)}...)"
+                "Mounted hosted payload '${payload.fileName}' (${payload.bytes.size} B, sha256:${payload.sha256Hex.take(12)}...)"
             )
         }
     }
@@ -92,7 +102,7 @@ class LocalHostServer(
         onServerLog(
             LogLevel.SUCCESS,
             LogSource.HOST,
-            "HTTP host daemon listening on http://127.0.0.1:$boundPort/ (single-file isolation)"
+            "HTTP host daemon listening on http://127.0.0.1:$boundPort/ (workspace & JSON active)"
         )
 
         acceptJob = scope.launch(Dispatchers.IO) {
@@ -130,58 +140,206 @@ class LocalHostServer(
     private fun handleClient(client: Socket) {
         client.use { socket ->
             socket.soTimeout = 4000
-            val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
-            val requestLine = reader.readLine() ?: return
-            val parts = requestLine.split(" ")
-            val method = parts.getOrNull(0) ?: "GET"
-            val rawPath = parts.getOrNull(1) ?: "/"
-            val path = rawPath.substringBefore("?")
-
             val out = socket.getOutputStream()
+            try {
+                val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
+                val requestLine = reader.readLine() ?: return
+                val parts = requestLine.split(" ")
+                val method = parts.getOrNull(0) ?: "GET"
+                val rawPath = parts.getOrNull(1) ?: "/"
+                val path = decodeRequestPath(rawPath.substringBefore("?"))
 
-            if (vaultLocked) {
-                val body = """{"status":"locked","operator":"SR","message":"Vault is locked"}""".toByteArray()
-                writeResponse(out, 423, "Locked", "application/json; charset=utf-8", body)
-                onServerLog(LogLevel.SEC, LogSource.VAULT, "$method $path -> 423 LOCKED")
+                if (vaultLocked) {
+                    val body = """{"status":"locked","operator":"SR","message":"Vault is locked"}""".toByteArray()
+                    writeResponse(out, 423, "Locked", "application/json; charset=utf-8", body)
+                    onServerLog(LogLevel.SEC, LogSource.VAULT, "$method $path -> 423 LOCKED")
+                    return
+                }
+
+                if (maintenanceMode) {
+                    val safeMsg = maintenanceMessage.replace("\"", "'")
+                    val body = """{"status":"maintenance","operator":"SR","message":"$safeMsg"}""".toByteArray()
+                    writeResponse(out, 503, "Service Unavailable", "application/json; charset=utf-8", body)
+                    onServerLog(LogLevel.WARN, LogSource.MAINT, "$method $path -> 503 MAINTENANCE")
+                    return
+                }
+
+                if (method != "GET" && method != "HEAD") {
+                    val body = """{"error":"Method Not Allowed"}""".toByteArray()
+                    writeResponse(out, 405, "Method Not Allowed", "application/json; charset=utf-8", body)
+                    return
+                }
+
+            // 1. Primary payload route (/ or /payload)
+            if (path == "/" || path == "/payload") {
+                val payload = mountedPayloadRef.get()
+                if (payload == null) {
+                    val body = """{"error":"No hosted file mounted"}""".toByteArray()
+                    writeResponse(out, 404, "Not Found", "application/json; charset=utf-8", body)
+                    onServerLog(LogLevel.WARN, LogSource.HOST, "$method $path -> 404 NO_PAYLOAD")
+                    return
+                }
+                val responseBody = if (method == "HEAD") ByteArray(0) else payload.bytes
+                writeResponse(out, 200, "OK", payload.mimeType, responseBody, payload.fileName)
+                onServerLog(
+                    LogLevel.SUCCESS,
+                    LogSource.HOST,
+                    "$method $path -> 200 OK (${payload.fileName}, ${payload.bytes.size} B)"
+                )
                 return
             }
 
-            if (maintenanceMode) {
-                val safeMsg = maintenanceMessage.replace("\"", "'")
-                val body = """{"status":"maintenance","operator":"SR","message":"$safeMsg"}""".toByteArray()
-                writeResponse(out, 503, "Service Unavailable", "application/json; charset=utf-8", body)
-                onServerLog(LogLevel.WARN, LogSource.MAINT, "$method $path -> 503 MAINTENANCE")
+            // 2. Hosted workspace files & JSON manifest (/api/files or /files or /files/)
+            if (path == "/api/files" || path == "/files" || path == "/files/") {
+                val manifestBytes = buildFilesManifestJson().toByteArray(Charsets.UTF_8)
+                val body = if (method == "HEAD") ByteArray(0) else manifestBytes
+                writeResponse(out, 200, "OK", "application/json; charset=utf-8", body, "files.json")
+                onServerLog(LogLevel.SUCCESS, LogSource.HOST, "$method $path -> 200 OK (manifest ${manifestBytes.size} B)")
                 return
             }
 
-            if (method != "GET" && method != "HEAD") {
-                val body = """{"error":"Method Not Allowed"}""".toByteArray()
-                writeResponse(out, 405, "Method Not Allowed", "application/json; charset=utf-8", body)
-                return
+            // 3. Individual hosted workspace file (/files/<relPath> or /<filename>.json or /<relPath>)
+            val requestedRel = if (path.startsWith("/files/")) {
+                path.removePrefix("/files/")
+            } else {
+                path.removePrefix("/")
+            }
+            val workspaceTarget = resolveWorkspaceFileSafe(requestedRel)
+            if (workspaceTarget != null) {
+                val fileBytes = runCatching { workspaceTarget.readBytes() }.getOrNull()
+                if (fileBytes != null) {
+                    val mime = mimeTypeForFileName(workspaceTarget.name)
+                    val responseBody = if (method == "HEAD") ByteArray(0) else fileBytes
+                    writeResponse(out, 200, "OK", mime, responseBody, workspaceTarget.name)
+                    onServerLog(
+                        LogLevel.SUCCESS,
+                        LogSource.HOST,
+                        "$method $path -> 200 OK (${workspaceTarget.name}, ${fileBytes.size} B)"
+                    )
+                    return
+                }
             }
 
-            if (path != "/" && path != "/payload") {
-                val body = """{"error":"Not Found — only active hosted payload is exposed"}""".toByteArray()
-                writeResponse(out, 404, "Not Found", "application/json; charset=utf-8", body)
-                onServerLog(LogLevel.WARN, LogSource.HOST, "$method $path -> 404 BLOCKED")
-                return
+            val body = """{"error":"Not Found — requested hosted path unavailable"}""".toByteArray()
+            writeResponse(out, 404, "Not Found", "application/json; charset=utf-8", body)
+            onServerLog(LogLevel.WARN, LogSource.HOST, "$method $path -> 404 NOT_FOUND")
+            } catch (e: Exception) {
+                runCatching {
+                    val err = """{"error":"${escapeJson(e.javaClass.simpleName)}"}""".toByteArray(Charsets.UTF_8)
+                    writeResponse(out, 500, "Internal Server Error", "application/json; charset=utf-8", err)
+                }
             }
+        }
+    }
 
-            val payload = mountedPayloadRef.get()
-            if (payload == null) {
-                val body = """{"error":"No hosted file mounted"}""".toByteArray()
-                writeResponse(out, 404, "Not Found", "application/json; charset=utf-8", body)
-                onServerLog(LogLevel.WARN, LogSource.HOST, "$method $path -> 404 NO_PAYLOAD")
-                return
+    private fun decodeRequestPath(rawPath: String): String {
+        return try {
+            URLDecoder.decode(rawPath, "UTF-8")
+        } catch (_: Exception) {
+            rawPath
+        }
+    }
+
+    private fun buildFilesManifestJson(): String {
+        val root = workspaceDir
+        val fileEntries = mutableListOf<String>()
+        if (root != null && root.exists() && root.isDirectory) {
+            val baseCanonical = runCatching { root.canonicalFile }.getOrNull()
+            if (baseCanonical != null) {
+                root.walkTopDown()
+                    .filter { f -> f.isFile && !isHiddenWorkspaceFile(f.name) }
+                    .sortedBy { it.relativeTo(root).path }
+                    .take(150)
+                    .forEach { file ->
+                        val rel = file.relativeTo(root).path.replace('\\', '/')
+                        val isJson = file.name.endsWith(".json", ignoreCase = true)
+                        fileEntries.add(
+                            """    {"name":"${escapeJson(file.name)}","relativePath":"${escapeJson(rel)}","url":"/files/${escapeJson(rel)}","sizeBytes":${file.length()},"mimeType":"${escapeJson(mimeTypeForFileName(file.name))}","isJson":$isJson}"""
+                        )
+                    }
             }
+        }
+        val baseUrl = if (boundPort > 0) "http://127.0.0.1:$boundPort" else ""
+        return buildString {
+            append("{\n")
+            append("  \"status\": \"ok\",\n")
+            append("  \"operator\": \"SR\",\n")
+            append("  \"baseUrl\": \"${escapeJson(baseUrl)}\",\n")
+            append("  \"fileCount\": ${fileEntries.size},\n")
+            append("  \"files\": [\n")
+            append(fileEntries.joinToString(",\n"))
+            if (fileEntries.isNotEmpty()) append("\n")
+            append("  ]\n")
+            append("}")
+        }
+    }
 
-            val responseBody = if (method == "HEAD") ByteArray(0) else payload.bytes
-            writeResponse(out, 200, "OK", payload.mimeType, responseBody, payload.fileName)
-            onServerLog(
-                LogLevel.SUCCESS,
-                LogSource.HOST,
-                "$method $path -> 200 OK (${payload.fileName}, ${payload.bytes.size} B)"
-            )
+    private fun escapeJson(raw: String): String = buildString(raw.length) {
+        for (ch in raw) {
+            when (ch) {
+                '\\' -> append("\\\\")
+                '"' -> append("\\\"")
+                '\n' -> append("\\n")
+                '\r' -> append("\\r")
+                '\t' -> append("\\t")
+                else -> append(ch)
+            }
+        }
+    }
+
+    private fun resolveWorkspaceFileSafe(rawRelPath: String): File? {
+        val root = workspaceDir ?: return null
+        if (!root.exists() || !root.isDirectory) return null
+
+        val normalized = rawRelPath.replace('\\', '/').trim().trimStart('/')
+        if (normalized.isBlank()) return null
+        val segments = normalized.split('/').filter { it.isNotEmpty() }
+        if (segments.any { it == "." || it == ".." || it.contains('\u0000') }) {
+            return null
+        }
+        val cleanRel = segments.joinToString("/")
+        if (isHiddenWorkspaceFile(segments.last())) return null
+
+        val baseCanonical = runCatching { root.canonicalFile }.getOrNull() ?: return null
+        val direct = runCatching { File(baseCanonical, cleanRel).canonicalFile }.getOrNull()
+        if (direct != null &&
+            direct.path.startsWith(baseCanonical.path + File.separator) &&
+            direct.isFile &&
+            !isHiddenWorkspaceFile(direct.name)
+        ) {
+            return direct
+        }
+
+        // Allow top-level JSON/script lookup (e.g. /accounts.json or /files/accounts.json)
+        // inside a single project directory such as SR-BR-GLORY/
+        if (!cleanRel.contains('/')) {
+            val topDirs = baseCanonical.listFiles { f -> f.isDirectory && !isHiddenWorkspaceFile(f.name) }.orEmpty()
+            for (dir in topDirs) {
+                val nested = runCatching { File(dir, cleanRel).canonicalFile }.getOrNull()
+                if (nested != null &&
+                    nested.path.startsWith(baseCanonical.path + File.separator) &&
+                    nested.isFile &&
+                    !isHiddenWorkspaceFile(nested.name)
+                ) {
+                    return nested
+                }
+            }
+        }
+        return null
+    }
+
+    private fun isHiddenWorkspaceFile(name: String): Boolean {
+        return name == ".nomedia" || name == ".sr_payload_sha" || name.startsWith(".")
+    }
+
+    private fun mimeTypeForFileName(name: String): String {
+        return when (name.substringAfterLast('.', "").lowercase(Locale.US)) {
+            "json" -> "application/json; charset=utf-8"
+            "py" -> "text/x-python; charset=utf-8"
+            "sh" -> "text/x-shellscript; charset=utf-8"
+            "txt", "md", "env", "log", "cfg" -> "text/plain; charset=utf-8"
+            "zip" -> "application/zip"
+            else -> "application/octet-stream"
         }
     }
 
@@ -212,7 +370,9 @@ class LocalHostServer(
         out.flush()
     }
 
-    suspend fun probeEndpoint(): ProbeResult = withContext(Dispatchers.IO) {
+    suspend fun probeEndpoint(): ProbeResult = probePath("/")
+
+    suspend fun probePath(rawPath: String = "/"): ProbeResult = withContext(Dispatchers.IO) {
         val port = boundPort
         if (!isRunning || port <= 0) {
             return@withContext ProbeResult(
@@ -223,8 +383,18 @@ class LocalHostServer(
                 verifiedSha256 = ""
             )
         }
+        val normalizedPath = rawPath.trim().let { p ->
+            when {
+                p.isBlank() -> "/"
+                p.startsWith("http://") || p.startsWith("https://") -> {
+                    runCatching { URL(p).file.ifBlank { "/" } }.getOrDefault("/")
+                }
+                p.startsWith("/") -> p
+                else -> "/$p"
+            }
+        }
         val startMs = System.currentTimeMillis()
-        val conn = (URL("http://127.0.0.1:$port/").openConnection() as HttpURLConnection).apply {
+        val conn = (URL("http://127.0.0.1:$port$normalizedPath").openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 2500
             readTimeout = 2500
@@ -239,7 +409,7 @@ class LocalHostServer(
                 .joinToString("") { "%02x".format(it) }
             val previewText = try {
                 val text = bytes.toString(Charsets.UTF_8)
-                if (text.length > 260) text.take(260) + "..." else text
+                if (text.length > 600) text.take(600) + "..." else text
             } catch (_: Exception) {
                 "<binary payload: ${bytes.size} bytes>"
             }

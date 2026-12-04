@@ -7,6 +7,7 @@ import com.example.data.model.HostConfig
 import com.example.data.model.HostedFile
 import com.example.data.model.LogLevel
 import com.example.data.model.LogSource
+import com.example.security.AccessKeyValidator
 import com.example.security.CryptoVaultManager
 import com.example.security.EncryptedEnvelope
 import com.google.firebase.Timestamp
@@ -383,9 +384,9 @@ class GuestHostDataStore(
         durationMinutes: Long,
         maxDevices: Long
     ): Result<AccessKey> {
-        val clean = code.trim().uppercase()
-        if (!clean.matches(ACCESS_KEY_REGEX)) {
-            return Result.failure(IllegalArgumentException("Use A-Z, 0-9, or '-' (3-40 chars)"))
+        val clean = AccessKeyValidator.normalize(code)
+        AccessKeyValidator.validationErrorOrNull(clean)?.let { msg ->
+            return Result.failure(IllegalArgumentException(msg))
         }
         if (_accessKeys.value.any { it.code == clean }) {
             return Result.failure(IllegalStateException("Access key '$clean' already exists"))
@@ -441,9 +442,9 @@ class GuestHostDataStore(
     }
 
     override suspend fun activateAccessKey(rawCode: String, deviceId: String): Result<AccessKeySession> {
-        val clean = rawCode.trim().uppercase()
-        if (!clean.matches(ACCESS_KEY_REGEX)) {
-            return Result.failure(IllegalArgumentException("Invalid access key format"))
+        val clean = AccessKeyValidator.normalize(rawCode)
+        AccessKeyValidator.validationErrorOrNull(clean)?.let { msg ->
+            return Result.failure(IllegalArgumentException(msg))
         }
         val key = _accessKeys.value.firstOrNull { it.code == clean }
             ?: return Result.failure(IllegalArgumentException("Access key '$clean' not found"))
@@ -457,7 +458,9 @@ class GuestHostDataStore(
         val alreadyBound = deviceId in key.boundDevices
         if (!alreadyBound && key.maxDevices > 0L && key.boundDevices.size >= key.maxDevices) {
             return Result.failure(
-                IllegalStateException("Device limit reached (${key.boundDevices.size}/${key.maxDevices} devices)")
+                IllegalStateException(
+                    "Device already full! Limit reached (${key.boundDevices.size}/${key.maxDevices} devices). Ask Admin to reset or increase limit."
+                )
             )
         }
         val newActivated = if (key.activatedAtMillis > 0L) key.activatedAtMillis else now
@@ -494,7 +497,10 @@ class GuestHostDataStore(
     }
 
     override suspend fun validateSession(code: String, deviceId: String): Result<AccessKeySession> {
-        val clean = code.trim().uppercase()
+        val clean = AccessKeyValidator.normalize(code)
+        AccessKeyValidator.validationErrorOrNull(clean)?.let { msg ->
+            return Result.failure(IllegalArgumentException(msg))
+        }
         val key = _accessKeys.value.firstOrNull { it.code == clean }
             ?: return Result.failure(IllegalStateException("Access key no longer exists"))
         if (key.revoked) {
@@ -504,9 +510,7 @@ class GuestHostDataStore(
         if (key.expiresAtMillis > 0L && now >= key.expiresAtMillis) {
             return Result.failure(IllegalStateException("Access key expired"))
         }
-        if (deviceId !in key.boundDevices) {
-            return Result.failure(IllegalStateException("Device binding reset by Admin"))
-        }
+        // Note: Preserve already-authenticated devices even when Admin resets boundDevices.
         return Result.success(
             AccessKeySession(
                 code = key.code,
@@ -670,6 +674,5 @@ class GuestHostDataStore(
 
     companion object {
         const val GUEST_UID = "guest_sr"
-        private val ACCESS_KEY_REGEX = Regex("^[A-Z0-9\\-]{3,40}$")
     }
 }

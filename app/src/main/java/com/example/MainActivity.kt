@@ -48,12 +48,12 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.auth.attemptAutoSignIn
 import com.example.auth.configureAppCheck
+import com.example.auth.signOutGoogleAccount
 import com.example.data.model.HostConfig
 import com.example.data.model.UiState
 import com.example.data.repository.AdminPolicyStore
 import com.example.data.repository.FirestoreHostDataStore
 import com.example.data.repository.FirestoreHostRepository
-import com.example.data.repository.GuestHostDataStore
 import com.example.security.CryptoVaultManager
 import com.example.server.TermuxAutoBootstrapper
 import com.example.server.TermuxSandboxManager
@@ -61,9 +61,11 @@ import com.example.service.HostForegroundService
 import com.example.ui.HostViewModel
 import com.example.ui.components.AccessKeyDialog
 import com.example.ui.components.AdminPanelDialog
+import com.example.ui.components.HostedFilesDialog
 import com.example.ui.components.NodeSettingsDialog
 import com.example.ui.components.TelegramPromptDialog
 import com.example.ui.components.VaultLockOverlay
+import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.PipMiniConsoleScreen
 import com.example.ui.screens.TerminalScreen
 import com.example.ui.theme.ObsidianBg
@@ -162,6 +164,9 @@ fun HostRoot(
     var firebaseUser by remember {
         mutableStateOf(if (hasFirebase) Firebase.auth.currentUser else null)
     }
+    var isCheckingAutoAuth by remember {
+        mutableStateOf(hasFirebase && Firebase.auth.currentUser == null)
+    }
 
     DisposableEffect(hasFirebase) {
         if (!hasFirebase) {
@@ -169,59 +174,84 @@ fun HostRoot(
         } else {
             val listener = FirebaseAuth.AuthStateListener { auth ->
                 firebaseUser = auth.currentUser
+                if (auth.currentUser != null) {
+                    isCheckingAutoAuth = false
+                }
             }
             Firebase.auth.addAuthStateListener(listener)
             onDispose { Firebase.auth.removeAuthStateListener(listener) }
         }
     }
 
-    // Silent Credential Manager check only (no sign-up or login UI ever shown)
     LaunchedEffect(hasFirebase) {
-        if (!hasFirebase) return@LaunchedEffect
+        if (!hasFirebase) {
+            isCheckingAutoAuth = false
+            return@LaunchedEffect
+        }
         attemptAutoSignIn(
             context = context,
             credentialManager = credentialManager,
-            onAuthSuccess = { firebaseUser = Firebase.auth.currentUser },
-            onUnauthenticated = { /* Stay cleanly in Guest Mode */ },
+            onAuthSuccess = {
+                firebaseUser = Firebase.auth.currentUser
+                isCheckingAutoAuth = false
+            },
+            onUnauthenticated = {
+                isCheckingAutoAuth = false
+            },
             scope = scope
         )
     }
 
-    val activeUid = firebaseUser?.uid
-    key(activeUid ?: GuestHostDataStore.GUEST_UID) {
-        HostAppShell(
-            authenticatedUid = activeUid,
-            isInPipMode = isInPipMode,
-            onSyncAutoPip = onSyncAutoPip,
-            onLaunchMiniOverlay = onLaunchMiniOverlay
+    val activeUser = firebaseUser
+    if (activeUser == null) {
+        AuthScreen(
+            isCheckingAutoAuth = isCheckingAutoAuth,
+            hasFirebase = hasFirebase,
+            onAuthSuccess = {
+                firebaseUser = Firebase.auth.currentUser
+                isCheckingAutoAuth = false
+            }
         )
+    } else {
+        val activeUid = activeUser.uid
+        key(activeUid) {
+            HostAppShell(
+                authenticatedUid = activeUid,
+                googleAccountEmail = activeUser.email.orEmpty(),
+                isInPipMode = isInPipMode,
+                onSyncAutoPip = onSyncAutoPip,
+                onLaunchMiniOverlay = onLaunchMiniOverlay,
+                onSignOutGoogle = {
+                    signOutGoogleAccount(credentialManager, scope) {
+                        firebaseUser = null
+                    }
+                }
+            )
+        }
     }
 }
 
 @Composable
 fun HostAppShell(
-    authenticatedUid: String?,
+    authenticatedUid: String,
+    googleAccountEmail: String,
     isInPipMode: Boolean,
     onSyncAutoPip: (Boolean) -> Unit,
-    onLaunchMiniOverlay: () -> Boolean
+    onLaunchMiniOverlay: () -> Boolean,
+    onSignOutGoogle: () -> Unit
 ) {
     val context = LocalContext.current
     val vaultManager = remember(context) { CryptoVaultManager(context) }
-    val storeKey = authenticatedUid ?: GuestHostDataStore.GUEST_UID
 
     val viewModel: HostViewModel = viewModel(
-        key = storeKey,
+        key = authenticatedUid,
         factory = viewModelFactory {
             initializer {
                 val app = checkNotNull(this[APPLICATION_KEY]) {
                     "APPLICATION_KEY missing from CreationExtras"
                 }
                 val vault = CryptoVaultManager(app)
-                val dataStore = if (authenticatedUid != null) {
-                    FirestoreHostDataStore(FirestoreHostRepository(app), authenticatedUid)
-                } else {
-                    GuestHostDataStore(app, vault)
-                }
+                val dataStore = FirestoreHostDataStore(FirestoreHostRepository(app), authenticatedUid)
                 HostViewModel(
                     appContext = app,
                     dataStore = dataStore,
@@ -229,7 +259,7 @@ fun HostAppShell(
                     bootstrapper = TermuxAutoBootstrapper(app),
                     sandboxManager = TermuxSandboxManager(app),
                     policyStore = AdminPolicyStore(app),
-                    currentUserId = storeKey
+                    currentUserId = authenticatedUid
                 )
             }
         }
@@ -248,6 +278,7 @@ fun HostAppShell(
     val bootstrapping by viewModel.bootstrapping.collectAsStateWithLifecycle()
     val boundPort by viewModel.boundPort.collectAsStateWithLifecycle()
     val serverActive by viewModel.serverActive.collectAsStateWithLifecycle()
+    val probeResult by viewModel.probeResult.collectAsStateWithLifecycle()
     val actionBanner by viewModel.actionBanner.collectAsStateWithLifecycle()
     val hasCustomPin by viewModel.hasCustomPin.collectAsStateWithLifecycle()
     val keepAlive24x7 by viewModel.keepAlive24x7.collectAsStateWithLifecycle()
@@ -264,6 +295,7 @@ fun HostAppShell(
     val showTelegramPrompt by viewModel.showTelegramPrompt.collectAsStateWithLifecycle()
 
     var showSettingsDialog by rememberSaveable { mutableStateOf(false) }
+    var showHostedFilesDialog by rememberSaveable { mutableStateOf(false) }
 
     val triggerMiniOverlay: () -> Unit = {
         if (!onLaunchMiniOverlay()) {
@@ -295,7 +327,7 @@ fun HostAppShell(
 
     val config = when (val st = configState) {
         is UiState.Success -> st.data
-        is UiState.Error -> HostConfig(userId = storeKey, operatorName = "SR")
+        is UiState.Error -> HostConfig(userId = authenticatedUid, operatorName = "SR")
         UiState.Loading -> null
     }
 
@@ -417,6 +449,11 @@ fun HostAppShell(
                 },
                 onOpenAccessKey = viewModel::openAccessKeyDialog,
                 onOpenMiniOverlay = triggerMiniOverlay,
+                onOpenHostedFiles = {
+                    if (!config.maintenanceMode) {
+                        showHostedFilesDialog = true
+                    }
+                },
                 modifier = Modifier
                     .fillMaxSize()
                     .widthIn(max = 840.dp)
@@ -432,6 +469,7 @@ fun HostAppShell(
             keepAlive24x7 = keepAlive24x7,
             overlayEnabled = overlayEnabled,
             isCloudSynced = viewModel.isCloudSynced,
+            googleAccountEmail = googleAccountEmail,
             privateVaultPath = vaultManager.getPrivateVaultPathDisplay(),
             sealedCount = vaultManager.listSealedFileCount(),
             accessSession = accessSession,
@@ -439,6 +477,7 @@ fun HostAppShell(
             deviceId = viewModel.deviceId,
             onOpenAccessKey = viewModel::openAccessKeyDialog,
             onLogoutAccessKey = viewModel::logoutAccessKey,
+            onSignOutGoogle = onSignOutGoogle,
             onToggle24x7 = viewModel::toggleKeepAlive24x7,
             onToggleOverlay = viewModel::toggleOverlayEnabled,
             onEnterMiniOverlay = triggerMiniOverlay,
@@ -447,6 +486,19 @@ fun HostAppShell(
             onResetPin = viewModel::resetVaultPinToDefault,
             onReinstallPackages = { viewModel.runAutoBootstrap(forceReinstall = true) },
             onDismiss = { showSettingsDialog = false }
+        )
+    }
+
+    if (showHostedFilesDialog && !config.maintenanceMode) {
+        HostedFilesDialog(
+            inventory = sandboxInventory,
+            serverActive = serverActive,
+            boundPort = boundPort,
+            probeResult = probeResult,
+            onReadFileFull = viewModel::readSandboxFileFull,
+            onProbePath = viewModel::probeHostPath,
+            onRunCurlCommand = viewModel::executeTerminalCommand,
+            onDismiss = { showHostedFilesDialog = false }
         )
     }
 

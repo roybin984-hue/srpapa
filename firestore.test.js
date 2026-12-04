@@ -306,12 +306,13 @@ test("Shared admin ZIP/script payloads allow signed-in reads while preventing ta
   await assertSucceeds(aliceDb.collection("sharedPayloads").doc("shared_zip_1").delete());
 });
 
-test("AccessKeys enforce duration>=1m, device limits, revocation, creator controls, and Telegram maintenance config", async () => {
+test("AccessKeys enforce SR-GAMER- prefix, duration>=1m, 100-device limits, scoped list, reset, revocation & creator controls", async () => {
   const unauthDb = testEnv.unauthenticatedContext().firestore();
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const charlieDb = testEnv.authenticatedContext("charlie_789").firestore();
   const ts = new Date(Date.now() - 2000);
-  const keyCode = "SR-KEY-TEST99";
+  const keyCode = "SR-GAMER-TEST99";
 
   // HostConfig supports telegramChannelUrl and telegramPromptEnabled
   const cfgRef = aliceDb.collection("users").doc(ALICE_UID).collection("config").doc("main");
@@ -322,6 +323,26 @@ test("AccessKeys enforce duration>=1m, device limits, revocation, creator contro
   }));
 
   await assertFails(unauthDb.collection("accessKeys").doc(keyCode).get());
+
+  // Keys without SR-GAMER- prefix or short suffixes are strictly rejected
+  for (const badCode of ["SR-KEY-TEST99", "BAD-123456", "GAMER-123456", "SR-GAMER-12"]) {
+    await assertFails(aliceDb.collection("accessKeys").doc(badCode).get());
+    await assertFails(
+      aliceDb.collection("accessKeys").doc(badCode).set({
+        code: badCode,
+        createdBy: ALICE_UID,
+        label: "Bad Prefix",
+        durationMinutes: 10,
+        maxDevices: 1,
+        boundDevices: [],
+        activatedAtMillis: 0,
+        expiresAtMillis: 0,
+        revoked: false,
+        createdAt: ts,
+        updatedAt: ts,
+      })
+    );
+  }
 
   // Cannot create 0-minute key
   await assertFails(
@@ -340,7 +361,7 @@ test("AccessKeys enforce duration>=1m, device limits, revocation, creator contro
     })
   );
 
-  // Valid 1-device, 10-minute key
+  // Valid 1-device, 10-minute SR-GAMER- key
   await assertSucceeds(
     aliceDb.collection("accessKeys").doc(keyCode).set({
       code: keyCode,
@@ -357,6 +378,11 @@ test("AccessKeys enforce duration>=1m, device limits, revocation, creator contro
     })
   );
 
+  // Scoped list query succeeds for creator, while unfiltered scan or Bob querying Alice's keys fails
+  await assertSucceeds(aliceDb.collection("accessKeys").where("createdBy", "==", ALICE_UID).get());
+  await assertFails(bobDb.collection("accessKeys").get());
+  await assertFails(bobDb.collection("accessKeys").where("createdBy", "==", ALICE_UID).get());
+
   const actMs = Date.now() - 1000;
   const expMs = actMs + 600000;
   // Bob binds first device safely
@@ -371,7 +397,7 @@ test("AccessKeys enforce duration>=1m, device limits, revocation, creator contro
 
   // Exceeding 1 device limit fails
   await assertFails(
-    bobDb.collection("accessKeys").doc(keyCode).update({
+    charlieDb.collection("accessKeys").doc(keyCode).update({
       boundDevices: ["dev_1", "dev_2"],
       activatedAtMillis: actMs,
       expiresAtMillis: expMs,
@@ -398,13 +424,57 @@ test("AccessKeys enforce duration>=1m, device limits, revocation, creator contro
   );
   await assertFails(bobDb.collection("accessKeys").doc(keyCode).delete());
 
-  // Creator Alice can reset devices, revoke, and delete
+  // Creator Alice resets boundDevices without revoking, allowing Charlie to bind fresh slot
+  await assertSucceeds(
+    aliceDb.collection("accessKeys").doc(keyCode).update({
+      boundDevices: [],
+      updatedAt: new Date(Date.now() - 150),
+    })
+  );
+  await assertSucceeds(
+    charlieDb.collection("accessKeys").doc(keyCode).update({
+      boundDevices: ["dev_charlie"],
+      activatedAtMillis: actMs,
+      expiresAtMillis: expMs,
+      updatedAt: new Date(Date.now() - 120),
+    })
+  );
+
+  // 100-device SR-GAMER- key creation & multi-device binding
+  const key100 = "SR-GAMER-100DEVS";
+  await assertSucceeds(
+    aliceDb.collection("accessKeys").doc(key100).set({
+      code: key100,
+      createdBy: ALICE_UID,
+      label: "100 Phones",
+      durationMinutes: 60,
+      maxDevices: 100,
+      boundDevices: [],
+      activatedAtMillis: 0,
+      expiresAtMillis: 0,
+      revoked: false,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(
+    bobDb.collection("accessKeys").doc(key100).update({
+      boundDevices: ["phone_01", "phone_02"],
+      activatedAtMillis: actMs,
+      expiresAtMillis: expMs,
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+
+  // Creator Alice can revoke and delete
   await assertSucceeds(
     aliceDb.collection("accessKeys").doc(keyCode).update({
       boundDevices: [],
       revoked: true,
-      updatedAt: new Date(Date.now() - 100),
+      updatedAt: new Date(Date.now() - 90),
     })
   );
   await assertSucceeds(aliceDb.collection("accessKeys").doc(keyCode).delete());
+  await assertSucceeds(aliceDb.collection("accessKeys").doc(key100).delete());
 });
+

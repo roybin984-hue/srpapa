@@ -63,6 +63,53 @@ object TermuxScriptRunner {
     private const val MAX_ZIP_INSPECT_BYTES = 16L * 1024L * 1024L
     private const val MAX_SCAN_LINES = 6000
 
+    private val PYTHON_STDLIB = setOf(
+        "os", "sys", "time", "json", "re", "math", "random", "datetime", "hashlib", "hmac",
+        "asyncio", "socket", "struct", "uuid", "itertools", "secrets", "traceback", "base64",
+        "collections", "string", "typing", "urllib", "concurrent", "warnings", "importlib",
+        "shutil", "ssl", "subprocess", "types", "pathlib", "io", "functools", "threading",
+        "queue", "copy", "logging", "argparse", "signal", "platform", "glob", "gzip", "zipfile",
+        "binascii", "codecs", "contextlib", "dataclasses", "enum", "getpass", "http", "inspect",
+        "tempfile", "textwrap", "timeit", "unittest", "zlib"
+    )
+
+    private val IMPORT_TO_PIP_MAP = mapOf(
+        "crypto" to "pycryptodome",
+        "cryptodome" to "pycryptodomex",
+        "google" to "protobuf",
+        "protobuf_decoder" to "protobuf-decoder",
+        "google_play_scraper" to "google-play-scraper",
+        "pil" to "pillow",
+        "bs4" to "beautifulsoup4",
+        "yaml" to "pyyaml",
+        "cv2" to "opencv-python",
+        "dotenv" to "python-dotenv"
+    )
+
+    fun mapImportToPipPackage(rawModule: String): String {
+        val clean = rawModule.trim()
+        val lower = clean.lowercase()
+        return IMPORT_TO_PIP_MAP[lower] ?: clean
+    }
+
+    fun collectImportedModules(
+        scriptText: String,
+        localModuleNames: Set<String> = emptySet(),
+        out: MutableSet<String>
+    ) {
+        val localLower = localModuleNames.map { it.lowercase() }.toSet()
+        for (rawLine in scriptText.lines().take(MAX_SCAN_LINES)) {
+            val cleaned = rawLine.trim()
+            if (cleaned.startsWith("#")) continue
+            val m = PY_IMPORT_REGEX.find(cleaned) ?: continue
+            val mod = m.groupValues[1]
+            val modLower = mod.lowercase()
+            if (modLower !in PYTHON_STDLIB && modLower !in localLower) {
+                out.add(mapImportToPipPackage(mod))
+            }
+        }
+    }
+
     fun analyzeFileForRunner(fileName: String, contentBytes: ByteArray): ParsedRunnerPlan {
         if (isZipPayload(fileName, contentBytes)) {
             return analyzeZipArchive(fileName, contentBytes)
@@ -139,6 +186,16 @@ object TermuxScriptRunner {
             // Keep safe fallback if ZIP directory metadata is partial
         }
 
+        val localModNames = candidateScripts
+            .map { (path, _) -> path.substringAfterLast('/').substringBeforeLast('.') }
+            .toSet()
+
+        for ((path, content) in candidateScripts) {
+            if (path.endsWith(".py", ignoreCase = true)) {
+                collectImportedModules(content, localModNames, reqModules)
+            }
+        }
+
         val preferredNames = listOf("main.py", "bot.py", "app.py", "run.py", "index.py", "start.sh", "run.sh")
         val primary = candidateScripts.firstOrNull { (path, _) ->
             preferredNames.any { path.substringAfterLast('/').equals(it, ignoreCase = true) }
@@ -153,7 +210,8 @@ object TermuxScriptRunner {
             isZipArchive = true,
             zipEntryCount = entryCount,
             entryScriptName = entryScriptName,
-            extraModules = reqModules
+            extraModules = reqModules,
+            localModuleNames = localModNames
         )
     }
 
@@ -179,7 +237,8 @@ object TermuxScriptRunner {
         isZipArchive: Boolean,
         zipEntryCount: Int,
         entryScriptName: String?,
-        extraModules: Set<String>
+        extraModules: Set<String>,
+        localModuleNames: Set<String> = emptySet()
     ): ParsedRunnerPlan {
         val allNonBlankLines = text.lines()
             .map { it.trimEnd() }
@@ -194,7 +253,14 @@ object TermuxScriptRunner {
 
         val namePrompts = mutableListOf<String>()
         val allPrompts = mutableListOf<String>()
-        val imports = extraModules.toMutableSet()
+        val imports = linkedSetOf<String>()
+        val localLower = localModuleNames.map { it.lowercase() }.toSet()
+        for (rawMod in extraModules) {
+            val mapped = mapImportToPipPackage(rawMod)
+            if (mapped.lowercase() !in PYTHON_STDLIB && mapped.lowercase() !in localLower) {
+                imports.add(mapped)
+            }
+        }
         val effectiveName = entryScriptName ?: displayFileName
         var detectedPython = effectiveName.endsWith(".py", ignoreCase = true) || isZipArchive
         var detectedPythonVer = "3.12.7"
@@ -219,8 +285,9 @@ object TermuxScriptRunner {
             if (impMatch != null) {
                 detectedPython = true
                 val mod = impMatch.groupValues[1]
-                if (mod !in setOf("os", "sys", "time", "json", "re", "math", "random", "datetime", "hashlib")) {
-                    imports.add(mod)
+                val modLower = mod.lowercase()
+                if (modLower !in PYTHON_STDLIB && modLower !in localLower) {
+                    imports.add(mapImportToPipPackage(mod))
                 }
             }
 
@@ -284,11 +351,11 @@ object TermuxScriptRunner {
             isZipArchive = isZipArchive,
             zipEntryCount = zipEntryCount,
             entryScriptName = entryScriptName,
-            requiredModules = imports.toList().take(12),
+            requiredModules = imports.toList().take(64),
             promptTitle = promptTitle,
             menuOptions = finalOptions,
             detectedNamePrompts = finalNamePrompts,
-            detectedPrompts = allPrompts.take(12),
+            detectedPrompts = allPrompts.take(16),
             promptStepOptions = promptStepOptions,
             scriptLines = snippetLines
         )
@@ -525,7 +592,7 @@ object TermuxScriptRunner {
             }
         }
 
-        if (!hasIdentityStep) {
+        if (!hasIdentityStep && policy.lockIdentityPrompt && (steps.isNotEmpty() || plan.detectedNamePrompts.any { !it.startsWith("Auto-Identity") })) {
             steps.add(
                 PreviewInteractiveStep(
                     index = idx,

@@ -74,6 +74,7 @@ fun NodeSettingsDialog(
     keepAlive24x7: Boolean,
     overlayEnabled: Boolean,
     isCloudSynced: Boolean,
+    googleAccountEmail: String = "",
     privateVaultPath: String,
     sealedCount: Int,
     accessSession: AccessKeySession?,
@@ -81,6 +82,7 @@ fun NodeSettingsDialog(
     deviceId: String,
     onOpenAccessKey: () -> Unit,
     onLogoutAccessKey: () -> Unit,
+    onSignOutGoogle: () -> Unit = {},
     onToggle24x7: (Boolean) -> Unit,
     onToggleOverlay: (Boolean) -> Unit,
     onEnterMiniOverlay: () -> Unit,
@@ -167,9 +169,10 @@ fun NodeSettingsDialog(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text("Access Key Session", style = MaterialTheme.typography.labelLarge)
+                                    val activeCode = accessSession?.code
                                     Text(
-                                        text = if (hasValidSession && accessSession != null) {
-                                            "Key: ${accessSession.code} • ${HostViewModel.formatCountdown(remainingSeconds)} left"
+                                        text = if (hasValidSession && activeCode != null) {
+                                            "Key: $activeCode • ${HostViewModel.formatCountdown(remainingSeconds)} left"
                                         } else {
                                             "Device ${deviceId.take(12)} • Requires active key"
                                         },
@@ -223,37 +226,64 @@ fun NodeSettingsDialog(
                         }
                     }
 
-                    // Online Sync & Sandbox Status
+                    // Online Sync & Google Account Status
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
                         shape = MaterialTheme.shapes.medium,
                         color = TerminalBg,
                         border = BorderStroke(1.dp, SlateBorder)
                     ) {
-                        Row(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(12.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("Firebase Online Sync", style = MaterialTheme.typography.labelLarge)
-                                Text(
-                                    text = if (isCloudSynced) {
-                                        "Live cloud sync active (keys & files)"
-                                    } else {
-                                        "Private guest sandbox active"
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Firebase Online Sync", style = MaterialTheme.typography.labelLarge)
+                                    Text(
+                                        text = if (isCloudSynced) {
+                                            googleAccountEmail.ifBlank { "Live cloud sync active (keys & files)" }
+                                        } else {
+                                            "Private sandbox active"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                StatusPill(
+                                    label = if (isCloudSynced) "FIREBASE" else "LOCAL",
+                                    containerColor = if (isCloudSynced) EmeraldContainer else CyanContainer,
+                                    contentColor = if (isCloudSynced) EmeraldOnContainer else CyanOnContainer
                                 )
                             }
-                            StatusPill(
-                                label = if (isCloudSynced) "FIREBASE" else "GUEST",
-                                containerColor = if (isCloudSynced) EmeraldContainer else CyanContainer,
-                                contentColor = if (isCloudSynced) EmeraldOnContainer else CyanOnContainer
-                            )
+                            if (isCloudSynced) {
+                                OutlinedButton(
+                                    onClick = {
+                                        onDismiss()
+                                        onSignOutGoogle()
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .testTag("settings_sign_out_google_button"),
+                                    border = BorderStroke(1.dp, SlateBorder)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.Logout,
+                                        contentDescription = null,
+                                        tint = CrimsonLock,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Switch / Sign Out Google Account", color = CrimsonLock)
+                                }
+                            }
                         }
                     }
 
